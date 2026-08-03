@@ -83,14 +83,14 @@ def main():
           hline=args.baseline_ahu_kw, hlabel=f"baseline {args.baseline_ahu_kw:.2f} kW")
     panel(axes[1, 2], "train/explained_variance", "train/explained_variance")
 
-    # Row 3 — comfort terms + value loss. Prefer temp_dev (RMS °C from the 21°C
-    # target — the deviation-from-target objective) when logged; fall back to the
-    # band-violation term for older runs that didn't log it.
+    # Row 3 — comfort terms + value loss. Prefer temp_dev (RMS °C outside the
+    # comfort band) when logged; fall back to the summed band-violation term for
+    # older runs that didn't log it.
     x, _ = series("rollout/temp_dev")
     if x:
-        panel(axes[2, 0], "rollout/temp_dev", "rollout/temp_dev [RMS °C from 21]")
+        panel(axes[2, 0], "rollout/temp_dev", "rollout/temp_dev [RMS °C out of band]")
     else:
-        panel(axes[2, 0], "rollout/temp_violation", "rollout/temp_violation")
+        panel(axes[2, 0], "rollout/temp_violation", "rollout/temp_violation [Σ °C]")
     panel(axes[2, 1], "rollout/comfort_ok", "rollout/comfort_ok [frac in band]")
     panel(axes[2, 2], "train/value_loss", "train/value_loss")
 

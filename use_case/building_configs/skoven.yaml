@@ -100,15 +100,12 @@ radiator:
 # actually used (~18 C too hot), which pinned the ECL310 mixing valve wide open
 # (shunt ceiling ~46-48 C at sim return temps) so the supply — and radiator
 # power — was stuck ~constant regardless of weather: the reset was inoperative
-# and zones drifted up through spring. See scripts/diag_curve_fit.py.
+# and zones drifted up through spring. (Fit done with a one-off least-squares
+# script against ecl310_TSupHea_y vs outdoor_temperature, winter heating-on
+# samples only; re-derivable from the exported CSVs if the curve ever changes.)
 heating_curve:
   s: 1.2
   b: 23.6
   delta: 0.0
   T_min: 20.0
   T_max: 80.0
-  # ECL310 room compensation: supply setpoint is trimmed by
-  # room_comp_k * (mean_room_temp - 21). Closes the room-temperature loop that
-  # the fixed-position radiator valves otherwise lack, so the baseline holds
-  # ~21 C instead of drifting up through spring. Used by baseline_eval.py.
-  room_comp_k: 4.0

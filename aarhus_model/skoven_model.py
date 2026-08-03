@@ -9,10 +9,8 @@ Three-stage fcn() pattern (mirrors T4BGymUseCase/boptest_model/5_rooms_model.py)
   - ahu_fcn      : AHU heat recovery + fan + heating coil + per-zone dampers
   - fcn          : master function calling all three
 
-Zone topology (fallback — 3 zones):
-  core    — central zone, adjacent to floor0 and floor1
-  floor0  — ground-floor zone, exposed to outdoor
-  floor1  — first-floor zone, exposed to outdoor
+Zone topology: 4 rooms (room_a..room_d) in a ring, each adjacent to two
+neighbours and exposed to the outdoor — see ZONES below.
 
 CALIBRATION vs SIMULATION mode (calibration_mode flag):
   - calibration_mode=True  : boundary inputs read from CSV (BMS Fremløb drives
@@ -314,6 +312,30 @@ def envelope_fcn(self, *, calibration_mode: bool = True,
             )
 
 
+# Each radiator valve is OVERSIZED by RADIATOR_OVERSIZE_FACTOR (waterFlowRateMax
+# = factor * energy-balance-sized design flow; valveAuthority = 1 -> linear, so
+# flow = position * max) -- headroom for the RL radiator-valve trim to BOOST a
+# room's flow above its sized design value, not just throttle below it (mirrors
+# AHU_DEFAULTS["vav_oversize_factor"] for the per-room dampers). Because the
+# valve is linear, RADIATOR_BASE_POSITION = 1/RADIATOR_OVERSIZE_FACTOR
+# reproduces EXACTLY the original (un-oversized) design flow on the oversized
+# valve. The per-room position schedules all default here, so the rule-based
+# baseline / non-RL fallback (radiator_trim_enabled=False) is byte-for-byte
+# unchanged; RL trims below OR above it, up to fully open (position=1.0, which
+# now delivers RADIATOR_OVERSIZE_FACTOR x the design flow).
+# Both constants tuned via scripts/tune_radiator_valve.py (see there for the
+# sweep and selection criterion) — this is a cheap rule-based-driver sweep of
+# the LOCAL throttle controller, not a full RL-in-the-loop optimization.
+RADIATOR_OVERSIZE_FACTOR = 1.3   # "slightly" oversized, chosen on design grounds:
+# scripts/tune_radiator_valve.py's uniform-21C-setpoint sweep can't discriminate
+# this value (total energy is statistically identical across 1.0/1.2/1.4 —
+# oversizing only pays off once RL differentiates room setpoints, which a
+# uniform-target rule-based sweep can't exercise), so it's picked as a modest
+# fraction of AHU_DEFAULTS["vav_oversize_factor"]=2.0 (radiators are a more
+# direct thermal lever than ventilation air, so less headroom is needed).
+RADIATOR_BASE_POSITION = 1.0 / RADIATOR_OVERSIZE_FACTOR
+
+
 # ---------------------------------------------------------------------------
 # Hydronic — closed-loop mixing-shunt substation (the ONLY hydronic model)
 # ---------------------------------------------------------------------------
@@ -449,26 +471,39 @@ def hydronic_fcn(self, *, calibration_mode: bool = True) -> None:
     )
     self.add_connection(supply_mix, ecl310_sup_sensor, "airTemperatureOut", "measuredValue")
 
-    # ----- Fixed-opening radiator valves + radiators -------------------------
-    radiator_fixed_position = tb.ScheduleSystem(
-        id="radiator_fixed_position",
-        weekDayRulesetDict={
-            "ruleset_default_value": 1.0,
-            "ruleset_start_minute": [0], "ruleset_end_minute": [0],
-            "ruleset_start_hour": [0], "ruleset_end_hour": [24],
-            "ruleset_value": [1.0],
-        },
-    )
+    # ----- Per-room radiator valves + radiators ------------------------------
+    # Each valve gets its OWN position schedule (`{zone}_radiator_position`)
+    # instead of a single shared fixed-open schedule, so RL can modulate per-room
+    # hydronic flow — a TRV-style per-zone lever (the strong hydronic lever the
+    # weak air-side damper trim could not provide). Every schedule defaults to
+    # RADIATOR_BASE_POSITION (< 1.0 on the now-OVERSIZED valve, but reproducing
+    # EXACTLY the sized design flow — see RADIATOR_BASE_POSITION's docstring),
+    # so the rule-based baseline / non-RL fallback is UNCHANGED (same fixed
+    # flow, same calibration & energy-balance sizing). The supervisory gym
+    # (SupervisorySetpointGymSimulator) trims each valve below OR ABOVE this
+    # baseline (up to fully open = RADIATOR_OVERSIZE_FACTOR x design flow) to
+    # hold its room at that room's own RL setpoint; the baseline disables the
+    # trim (trim_enabled=False) so the incumbent stays conventional fixed-flow.
     return_junction = tb.ReturnFlowJunctionSystem(id="ecl310_return_junction")
     for slot, zone_id in enumerate(ZONES):
         zone = self.components[zone_id]
         # Construction max sets the (frozen) normalisation ceiling used by
         # _set_radiator_flows(...).set(normalized=False); 0.1 kg/s gives headroom
-        # above the energy-balance-sized fixed flow (~0.005-0.02 kg/s).
+        # above the OVERSIZED fixed flow (~0.005-0.02 kg/s design x
+        # RADIATOR_OVERSIZE_FACTOR, still well under 0.1 at the tuned factor).
         rad_valve = ValveTorchSystem(
             id=f"{zone_id}_radiator_valve", waterFlowRateMax=0.1, valveAuthority=1.0,
         )
-        self.add_connection(radiator_fixed_position, rad_valve, "scheduleValue", "valvePosition")
+        radiator_position = tb.ScheduleSystem(
+            id=f"{zone_id}_radiator_position",
+            weekDayRulesetDict={
+                "ruleset_default_value": RADIATOR_BASE_POSITION,
+                "ruleset_start_minute": [0], "ruleset_end_minute": [0],
+                "ruleset_start_hour": [0], "ruleset_end_hour": [24],
+                "ruleset_value": [RADIATOR_BASE_POSITION],
+            },
+        )
+        self.add_connection(radiator_position, rad_valve, "scheduleValue", "valvePosition")
 
         radiator = SpaceHeaterTorchSystem(id=f"{zone_id}_radiator", **RADIATOR_DEFAULTS)
         # Supply temperature now comes from the mixing shunt (the closed loop).
@@ -721,7 +756,15 @@ def make_envelope_fcn(calibration_mode: bool = True) -> Callable:
 
 
 def _set_radiator_flows(model, rad_flow: float) -> None:
-    """Set the four fixed radiator-valve design flows [kg/s] post-build.
+    """Set the four radiator-valve max flows [kg/s] post-build, from the
+    energy-balance-sized DESIGN flow `rad_flow`.
+
+    The valve max is OVERSIZED by RADIATOR_OVERSIZE_FACTOR (see the constant's
+    docstring above) so RADIATOR_BASE_POSITION reproduces exactly `rad_flow`
+    while leaving headroom up to position=1.0 for the RL radiator-valve trim.
+    Read as a module global (not a default arg) so a runtime patch of
+    RADIATOR_OVERSIZE_FACTOR (e.g. scripts/tune_radiator_valve.py's sweep)
+    takes effect on the next model build without reimporting this module.
 
     tps.Parameter stores its data NORMALISED to [0, 1] against the min/max frozen
     at construction, so the physical value must be written through .set(...,
@@ -730,9 +773,10 @@ def _set_radiator_flows(model, rad_flow: float) -> None:
     the radiators). The ECL310 primary mixing valve is deliberately LEFT at its
     high default max so the PID keeps fine authority over the supply blend.
     """
+    oversized_max = float(rad_flow) * RADIATOR_OVERSIZE_FACTOR
     for zone_id in ZONES:
         model.components[f"{zone_id}_radiator_valve"].waterFlowRateMax.set(
-            float(rad_flow), normalized=False
+            oversized_max, normalized=False
         )
 
 
@@ -927,11 +971,6 @@ def get_or_compute_sizing(window=None, step: int = 600, cache_path: str = None,
     return sizing
 
 
-def fcn(self) -> None:
-    """Default master fcn — calibration mode."""
-    make_fcn(calibration_mode=True)(self)
-
-
 def get_model(
     id: str = "skoven_model",
     fcn_: Optional[Callable] = None,
@@ -1006,36 +1045,3 @@ def load_model_and_params(
             print(f"Info: pickle not found yet — {pickle_path}")
 
     return model
-
-
-# Plot/eval targets — used by model_eval.py to overlay simulated vs measured.
-model_output_points = [
-    {
-        "component_id": "outdoor_environment",
-        "output_value": "outdoorTemperature",
-        "csv_path": _csv("outdoor_temperature.csv"),
-    },
-    {
-        "component_id": "ecl310_TSupHea_y",
-        "output_value": "measuredValue",
-        "csv_path": _csv("ecl310_TSupHea_y_processed.csv"),
-    },
-    {
-        "component_id": "ecl310_TRetHea_y",
-        "output_value": "measuredValue",
-        "csv_path": _csv("ecl310_TRetHea_y_processed.csv"),
-    },
-    {
-        "component_id": "varme_meter_power_sensor",
-        "output_value": "measuredValue",
-        "csv_path": _csv("varme_meter_power_kW.csv"),
-    },
-    *[
-        {
-            "component_id": f"{z}_indoor_temp_sensor",
-            "output_value": "measuredValue",
-            "csv_path": _csv(f"{z}_indoor_temperature.csv"),
-        }
-        for z in ZONES
-    ],
-]

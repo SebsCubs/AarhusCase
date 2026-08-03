@@ -29,7 +29,7 @@ sys.path.append(MAIN_DIR)
 from aarhus_model.skoven_model import load_model_and_params, ZONES
 from use_case.rl_config import (
     POLICY_CONFIG_PATH, PLOTS_DIR, COMFORT_SETPOINT_C, COMFORT_MIN_C, COMFORT_MAX_C,
-    load_rl_windows, dst_safe_chunks,
+    comfort_bands_for_index, load_rl_windows, dst_safe_chunks,
 )
 
 device = "cpu"
@@ -200,7 +200,11 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
     sim_times = _dt_index(simulator)
     dt_hours = _step_hours(sim_times)
 
-    # --- Per-room temperature vs the fixed comfort setpoint ---
+    # Comfort band per simulation step — flat [18,24] °C at every hour (see
+    # rl_config, the single source of truth shared with the reward).
+    band_lo, band_hi = comfort_bands_for_index(sim_times)
+
+    # --- Per-room temperature vs the comfort band ---
     zone_temp_raw = {}
     for zone_id in ZONES:
         T = _hist(simulator, f"{zone_id}_indoor_temp_sensor", "measuredValue")
@@ -210,8 +214,9 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
 
         plt.figure(figsize=(12, 6))
         plt.plot(temp.index, temp.values, label="Indoor Temperature", linewidth=2)
-        plt.axhline(COMFORT_MIN_C, linestyle="--", color="tab:blue", label="Comfort band")
-        plt.axhline(COMFORT_MAX_C, linestyle="--", color="tab:red")
+        plt.axhline(COMFORT_MIN_C, linestyle="--", color="tab:blue",
+                    label=f"Comfort band [{COMFORT_MIN_C:g},{COMFORT_MAX_C:g}]")
+        plt.axhline(COMFORT_MAX_C, linestyle="--", color="tab:blue")
         plt.title(f"{zone_id} — Temperature")
         plt.xlabel("Time")
         plt.ylabel("Temperature (°C)")
@@ -224,24 +229,26 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
         plt.close()
 
     # --- Comfort KPIs: two-sided degree-hours outside [MIN,MAX], % time in band,
-    #     and RMSE from the COMFORT_SETPOINT_C (21 °C) target. The RMSE-to-target
-    #     is what the deviation-from-target reward term optimises, so it makes the
-    #     RL-vs-baseline comparison meaningful on the tight-comfort objective (the
-    #     band KPIs alone read 100%/0 for anything inside the wide window). ---
-    print("\n--- Comfort KPIs ---")
+    #     and RMSE from the COMFORT_SETPOINT_C (21 °C) reference. The band terms
+    #     mirror the reward's comfort specification; the RMSE-to-21 is a
+    #     diagnostic only (the reward has no target-temperature term) — it shows
+    #     how far a policy drifts from the conventional operating point even when
+    #     the band KPIs read 100%/0 for everything inside the band. ---
+    print(f"\n--- Comfort KPIs (band [{COMFORT_MIN_C:g},{COMFORT_MAX_C:g}] °C) ---")
     total_degree_hours = 0.0
     total_in_band_frac = []
     zone_rmse_target = []
     for zone_id, T in zone_temp_raw.items():
-        viol_degC = np.maximum(0.0, COMFORT_MIN_C - T) + np.maximum(0.0, T - COMFORT_MAX_C)
+        n = len(T)
+        lo, hi = band_lo[:n], band_hi[:n]
+        viol_degC = np.maximum(0.0, lo - T) + np.maximum(0.0, T - hi)
         degree_hours = float(np.sum(viol_degC) * dt_hours)
-        in_band_pct = float(np.mean((T >= COMFORT_MIN_C) & (T <= COMFORT_MAX_C)) * 100.0)
+        in_band_pct = float(np.mean((T >= lo) & (T <= hi)) * 100.0)
         rmse_target = float(np.sqrt(np.mean((T - COMFORT_SETPOINT_C) ** 2)))
         total_degree_hours += degree_hours
         total_in_band_frac.append(in_band_pct)
         zone_rmse_target.append(rmse_target)
-        print(f"  {zone_id}: {degree_hours:8.2f} °C·h outside "
-              f"[{COMFORT_MIN_C:.0f},{COMFORT_MAX_C:.0f}]°C, "
+        print(f"  {zone_id}: {degree_hours:8.2f} °C·h outside band, "
               f"{in_band_pct:5.1f}% in band, "
               f"RMSE→{COMFORT_SETPOINT_C:.0f}°C = {rmse_target:4.2f} °C")
     mean_rmse_target = float(np.mean(zone_rmse_target))
@@ -295,13 +302,26 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
     except KeyError:
         print("Info: AHU fan power sensor not present in this model variant.")
 
-    try:
-        coil_power = _hist(simulator, "supply_heating_coil", "Power")
-        ahu_energy_kWh += float(np.sum(coil_power) * dt_hours / 1000.0)
-        print(f"Mean coil power: {np.mean(coil_power):.1f} W")
-    except KeyError:
-        pass
-    print(f"Total AHU energy (fan+coil): {ahu_energy_kWh:.2f} kWh")
+    # CoilTorchSystem exposes "heatingPower"/"coolingPower" — there is no "Power"
+    # port. Reading a missing port must NOT be swallowed: a silently-zero energy
+    # term is exactly how the coil went unaccounted for in every earlier run.
+    coil_cooling_kWh = 0.0
+    if "supply_heating_coil" in simulator.model.components:
+        coil_heating = _hist(simulator, "supply_heating_coil", "heatingPower")
+        ahu_energy_kWh += float(np.sum(coil_heating) * dt_hours / 1000.0)
+        print(f"Mean coil heating power: {np.mean(coil_heating):.1f} W")
+
+        # Reported separately, never folded into the AHU total: the coil is
+        # idealized (outletAirTemperature = setpoint unconditionally), so it
+        # "cools" whenever inlet air exceeds the setpoint even though
+        # supply_heating_coil models no chiller. Counting it as consumed energy
+        # would invent a machine the building does not have; hiding it would
+        # conceal the idealization doing physically impossible work.
+        coil_cooling = _hist(simulator, "supply_heating_coil", "coolingPower")
+        coil_cooling_kWh = float(np.sum(coil_cooling) * dt_hours / 1000.0)
+        print(f"Mean coil cooling power: {np.mean(coil_cooling):.1f} W "
+              f"(idealized free cooling — diagnostic only, not in AHU total)")
+    print(f"Total AHU energy (fan+coil heating): {ahu_energy_kWh:.2f} kWh")
 
     # --- Supply water temperature ---
     try:
@@ -373,6 +393,7 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
     return {
         "heating_energy_kWh": heating_energy_kWh,
         "ahu_energy_kWh": ahu_energy_kWh,
+        "ahu_coil_cooling_kWh": coil_cooling_kWh,
         "comfort_degree_hours": total_degree_hours,
         "comfort_pct_in_band": float(np.mean(total_in_band_frac)),
         "comfort_rmse_target": mean_rmse_target,

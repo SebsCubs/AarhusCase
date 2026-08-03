@@ -8,6 +8,7 @@ the exported weather CSV coverage in one file but not the other).
 import datetime
 import os
 
+import numpy as np
 import yaml
 from dateutil.tz import gettz
 
@@ -18,24 +19,99 @@ TZ = "Europe/Copenhagen"
 POLICY_CONFIG_PATH = os.path.join(SCRIPT_DIR, "policy_input_output.json")
 BUILDING_CONFIG_PATH = os.path.join(SCRIPT_DIR, "building_configs", "skoven.yaml")
 LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
-CHECKPOINT_DIR = os.path.join(LOG_DIR, "checkpoints")
 PLOTS_DIR = os.path.join(SCRIPT_DIR, "plots")
 
 STEP_SIZE = 600        # seconds
 EPISODE_STEPS = int(3600 * 24 * 5 / STEP_SIZE)   # 5-day episodes
 
-# Comfort is a RANGE [COMFORT_MIN_C, COMFORT_MAX_C], not a fixed point: the
-# supervisory RL controller emits per-room indoor-temperature setpoints and is
-# only asked to keep every room inside this band while minimising energy.
-# Excursions BELOW the min and ABOVE the max are both penalised (two-sided).
-# Shared between the reward (skoven_RL_control) and the eval/baseline KPI
-# computation so they can't drift apart.
-COMFORT_MIN_C = 19.0
-COMFORT_MAX_C = 26.0
+# --- RL control scenarios (model variants) ---------------------------------
+# Both scenarios expose the SAME 5-D action space — 4 per-room indoor-temperature
+# setpoints + 1 global supply-air-temperature setpoint — and the same cascade for
+# the shared hydronic loop: the MEAN of the 4 room setpoints drives the
+# outdoor-reset heating curve, which drives the untouched ECL310 PID/mixing valve.
+#
+# They differ in ONE controlled variable: which per-zone lever the room setpoints
+# reach. That isolates the value of per-room HYDRONIC zoning, which is the
+# hypothesis every earlier variant failed to test cleanly (the old `trim_enabled`
+# flag gated the air and hydronic trims together, so they could not be separated).
+#
+#   air      — per-room VAV dampers only. Radiator valves stay fully open at the
+#              energy-balance-sized flow, so the ONLY hydronic authority is the
+#              shared supply-water setpoint. A room can be served differently from
+#              its neighbours only by ventilation.
+#   hydronic — dampers PLUS per-room radiator valves (TRV-style). A room's setpoint
+#              error now also throttles its own radiator flow, so heat can be
+#              redistributed between rooms rather than only added.
+#
+# The rule-based baseline disables BOTH trims and is therefore identical for the
+# two scenarios — one incumbent, directly comparable across both.
+VARIANTS = {
+    "air": {
+        "damper_trim": True,
+        "radiator_trim": False,
+        "description": "Per-room VAV dampers only; shared supply water is the sole hydronic lever",
+    },
+    "hydronic": {
+        "damper_trim": True,
+        "radiator_trim": True,
+        "description": "Per-room VAV dampers + per-room radiator valves (hydronic zoning)",
+    },
+}
+DEFAULT_VARIANT = "hydronic"
+
+
+def variant_dirs(variant: str) -> dict:
+    """Per-variant output paths, so concurrent scenario runs cannot clobber each
+    other's checkpoints, tensorboard, monitors or plots."""
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown variant {variant!r}; expected one of {sorted(VARIANTS)}")
+    log = os.path.join(LOG_DIR, variant)
+    return {
+        "log": log,
+        "checkpoints": os.path.join(log, "checkpoints"),
+        "plots": os.path.join(SCRIPT_DIR, f"plots_{variant}"),
+        "plots_baseline": os.path.join(SCRIPT_DIR, f"plots_baseline_{variant}"),
+    }
+
+# ---------------------------------------------------------------------------
+# Comfort band — FLAT [COMFORT_MIN_C, COMFORT_MAX_C] = [18, 24] °C.
+#
+# Comfort is a RANGE, not a fixed point: the supervisory RL controller emits
+# per-room indoor-temperature setpoints and is only asked to keep every room
+# inside this band while minimising energy. Excursions BELOW the min and ABOVE
+# the max are both penalised (two-sided); anywhere inside the band costs zero
+# comfort, so the only gradient inside is "use less energy".
+#
+# This is the single source of truth for the band, shared by:
+#   - the reward       (skoven_RL_control.SkovenGymEnv.get_reward)
+#   - the KPIs         (model_eval.plot_results)
+#   - the baseline     (baseline_eval, via the shared plot_results KPIs)
+# so the three cannot drift apart.
+#
+# The band was previously TIME-OF-DAY dependent (tight [19,24] by day, wide
+# [12,30] at night for setback tolerance). It is now flat and time-invariant:
+# the same band applies at every hour, which also means the reward no longer
+# needs the datetime of the step. The comfort_band_for_* helpers below are kept
+# (same signatures) so the reward/KPI/baseline call sites are unchanged — they
+# now simply ignore the time argument.
+COMFORT_MIN_C = 18.0
+COMFORT_MAX_C = 24.0
 # Kept as the baseline target / plot reference (a sensible operating point
-# inside the band); the old fixed-setpoint reward/KPIs are superseded by the band.
+# inside the band); the reward itself has no target-temperature term.
 COMFORT_SETPOINT_C = 21.0
-COMFORT_DEADBAND_C = 0.2
+
+
+def comfort_band_for_datetime(dt) -> tuple:
+    """(min, max) comfort bounds [°C]. Flat band — `dt` is ignored."""
+    return COMFORT_MIN_C, COMFORT_MAX_C
+
+
+def comfort_bands_for_index(index):
+    """Vectorised (min_arr, max_arr) comfort bounds [°C] for a pandas
+    DatetimeIndex. Flat band, so both arrays are constant — kept as arrays so
+    the eval/baseline KPI code can score a whole trajectory elementwise."""
+    n = len(index)
+    return np.full(n, COMFORT_MIN_C), np.full(n, COMFORT_MAX_C)
 
 
 def load_building_config() -> dict:

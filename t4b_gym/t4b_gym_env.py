@@ -636,7 +636,38 @@ class T4BGymEnv(gym.Env):
             padding_length = self.forecast_horizon + 1 - len(forecast)
             padding = pd.Series([last_value] * padding_length)
             forecast = pd.concat([forecast, padding])
-            
+
+        return forecast
+
+    def _get_forecast_from_history(self, component, column_name: str) -> np.ndarray:
+        """Perfect-foresight forecast window for a leaf Scalar output (e.g.
+        OutdoorEnvironmentSystem's outdoorTemperature/globalIrradiation).
+
+        These components are CSV-replay leaf nodes: Twin4Build eagerly loads
+        the entire episode's future values into the output's history tensor
+        at initialize()/reset() time, so the "forecast" is just an index into
+        already-simulated ground truth (no forecast-error model needed). This
+        mirrors _get_forecast()'s alignment (start_idx = current_step) and
+        tail-padding behavior, but reads component.output[...].history()
+        instead of a combined .df (which these components never populate in
+        CSV/spreadsheet mode).
+        """
+        scalar = component.output[column_name]
+        start_idx = self.simulator.current_step
+        n_t = scalar.n_t
+        end_idx = min(start_idx + self.forecast_horizon + 1, n_t)
+
+        forecast = scalar.history(i_t=slice(start_idx, end_idx), i_s=0, i_c=0)
+        forecast = forecast.detach().cpu().numpy()
+
+        if len(forecast) < self.forecast_horizon + 1:
+            if start_idx >= n_t - 1:
+                last_value = scalar.history(i_t=n_t - 1, i_s=0, i_c=0).item()
+            else:
+                last_value = forecast[-1]
+            padding_length = self.forecast_horizon + 1 - len(forecast)
+            forecast = np.concatenate([forecast, np.full(padding_length, last_value)])
+
         return forecast
 
     def _get_obs(self):
@@ -671,32 +702,22 @@ class T4BGymEnv(gym.Env):
                     break
             if outdoor_env_component is None:
                 raise ValueError("OutdoorEnvironment component not found in the model")
-            #get the df from the OutdoorEnvironment component
-            df = outdoor_env_component.df
-            
+
             # Map forecast keys to their corresponding column names
             global_forecast_columns = {
                 "outdoor_temperature": "outdoorTemperature",
                 "global_irradiation": "globalIrradiation",
             }
-            
-            # Get forecasts for each requested key
-            horizon = self.forecast_horizon + 1
+
+            # Get forecasts for each requested key. OutdoorEnvironmentSystem is
+            # CSV-replay-only here (no combined .df), so forecasts are read as
+            # perfect foresight directly off the output's history tensor.
             for component_id, signals in self.io_config_dict['forecasts'].items():
                 if component_id in global_forecast_columns:
                     col = global_forecast_columns[component_id]
                     for signal_name, signal_config in signals.items():
-                        if df is not None and col in getattr(df, "columns", []):
-                            model_obs[signal_name] = self._get_forecast(df, col).values
-                        else:
-                            # Dev-branch OutdoorEnvironmentSystem stores per-signal
-                            # time series (no combined .df). Fall back to a flat
-                            # forecast from the component's current output value.
-                            try:
-                                cur = float(outdoor_env_component.output[col].get())
-                            except Exception:
-                                cur = 0.0
-                            model_obs[signal_name] = np.full(horizon, cur)
+                        model_obs[signal_name] = self._get_forecast_from_history(
+                            outdoor_env_component, col)
 
 
             #Occupancy values vary from model to model, they are provided as a list of schedule components
