@@ -1,8 +1,11 @@
 # Calibration Runbook — Skoven CLOSED-LOOP model
 
 How to (re)run parameter estimation and validation for the closed-loop Skoven
-digital twin. Run everything from `/home/sebscubs/repos/AarhusCase/AarhusCase`
-(so `uv run` uses the right project venv).
+digital twin. Run everything from the repo root with `uv run` and `CI=1`
+(Twin4Build's curses progress UI fails without a TTY). Twin4Build must be the
+dev commit `74e4b0a9` (branch `aarhus-pin` in `../Twin4Build`): `main` lacks the
+gym stepping API, later `dev` removed `adjacentZoneTemperature`. Logs of the
+latest run are kept in `results/calibration/`.
 
 ## What gets calibrated, and how
 
@@ -17,13 +20,17 @@ dictated by what the differentiable estimator can actually reach:
 | Subsystem | AD-estimated | Sized physically (not AD) |
 | :-- | :-- | :-- |
 | Envelope (per zone) | `C_air, C_wall, C_int, C_boundary, R_out, R_in, R_int, R_boundary` (Stage 1) | — |
-| Closed-loop substation | ECL310 PID `kp, Ti`; per-radiator `thermalMassHeatCapacity` (Stage 2) | radiator `Q_flow_nominal_sh` (→ UA) + fixed radiator-loop flow, from the energy balance |
+| Closed-loop substation | ECL310 PID `kp` (Ti fixed 1800 s); per-radiator `thermalMassHeatCapacity` (Stage 2) | radiator `Q_flow_nominal_sh` (→ UA) + fixed radiator-loop flow, from the energy balance |
 
 Why the radiator UA + flow are *sized*, not AD-estimated:
 - The radiator overall heat-transfer coefficient `UA` is the lever that sets the
   supply→return ΔT, but `SpaceHeaterTorchSystem` re-derives `UA` from the
   (non-differentiable) nominal rating inside `initialize()` and freezes it, so it
   is not reachable by the gradient estimator.
+- Twin4Build bug: that `initialize()` writes UA into the *normalised* Parameter slot
+  (`UA.data.fill_`), so `UA.get()` came back 10x too large. `skoven_model._pin_radiator_ua`
+  now computes UA from the rating itself, writes it in physical units and sets
+  `initialize_UA=False`. Never rely on Twin4Build's own UA solve here.
 - `ValveTorchSystem(waterFlowRateMax=…)` is ignored by the dev-branch build (it
   resets to ~1 kg/s); flows must be written **post-build** onto the parameter
   tensor. The ECL310 primary valve is left high-authority on purpose (the PID only
@@ -62,13 +69,41 @@ uv run python -m data_ingest.export_t4b_csvs --building skoven --start 2025-01-0
 ## Step 2 — Stage 1: envelope AD estimation
 ```bash
 AARHUS_MAXITER=40 uv run python aarhus_model/only_envelope_param_est.py --building skoven
+uv run python scripts/envelope_longrun_check.py --start 2025-01-06 --end 2025-03-31
 ```
-- Window: 2025-01-15 → 2025-01-22 (cold; ReMoni + measured heat boundary present;
-  from `skoven.yaml: envelope_start/end`).
-- Estimates the 8 RC parameters per zone (32 total) against the four
-  `{zone}_indoor_temp_sensor` measurements, `method=("scipy","SLSQP","ad")`.
-- Runtime ~3–5 min. Output pickle: `models/skoven_envelope_estimation/result.pickle`.
-- `AARHUS_MAXITER` trades fit vs time (40 is a good default; raise for a tighter fit).
+- Window: 2025-01-06 → 2025-03-03 (8 weeks, `skoven.yaml: envelope_start/end`), step
+  1800 s; 3–31 March 2025 is held out. Forcing: measured per-room heat input
+  (`Q_meter/4`), outdoor T and irradiation.
+- Estimates the 8 RC parameters per zone + shared `C_int, R_int` (34 total) against the
+  four `{zone}_indoor_temp_sensor` measurements, `method=("scipy","SLSQP","ad")` with
+  Twin4Build's `fast` single-shooting objective (`AARHUS_FAST=1`, the default here).
+- **Memory:** the default object-graph objective needs >5 GB for a multi-week window
+  and took the 7.5 GB dev machine down (2026-11-23). With `fast` it stays at ~1.4 GB.
+  Run long jobs under `scripts/memguard.sh <pattern> <min_free_MB> <log>`.
+- `--bounds physical` (default): solar apertures `f_wall, f_air ≤ 0.12 × floor area`
+  (m²), `R_out ≤ 0.1 K/W` (≥10 W/K to outdoors), `C_wall ≤ 2e8 J/K`. `--bounds wide`
+  restores the original 0–100 / 0.5 / 1e9 bounds.
+- Runtime ~8 min (40 iterations). Output pickle: `models/skoven_envelope_estimation/result.pickle`.
+- `envelope_longrun_check.py` is the acceptance test: free-run over Jan–Mar and look at
+  the weekly bias per room. A slow mode shows up as a bias that keeps growing.
+
+**Why the 1-week fit was replaced (2026-11-23).** The 15–22 Jan fit parked room D at
+5.5 W/K to outdoors with a 37 m² solar aperture onto a 5e8 J/K wall. Inside one week
+that is invisible; over a season the wall integrates the rising sun and room D runs
+away (free-run bias +7 °C over Jan–Feb, +28 °C in March). In the closed loop only the
+3-ACH ventilation held it, so every reduced-ventilation scenario overheated room D.
+Free-run RMSE / bias (°C), envelope only:
+
+| Room | old, Jan 6–Mar 2 | old, Mar 3–31 (held out) | new, Jan 6–Mar 2 | new, Mar 3–31 (held out) |
+| :-- | --: | --: | --: | --: |
+| A | 0.71 / −0.24 | 1.86 / +1.52 | 0.63 / −0.02 | 0.75 / +0.16 |
+| B | 0.99 / +0.70 | 3.63 / +3.48 | 0.59 / +0.02 | 1.56 / +1.29 |
+| C | 1.53 / +1.20 | 4.21 / +4.13 | 0.49 / −0.01 | 1.15 / +0.95 |
+| D | 9.15 / +7.01 | 28.48 / +27.88 | 1.17 / −0.21 | 1.52 / +0.73 |
+
+Tuned baseline, 90-day 2025–26 season, °C·h outside the comfort band: S0 178 → 0,
+S6 (0.9 ACH, opening hours) 6 904 → 0. Radiator sizing rose from 1.42 to 1.76 kW.
+The previous pickles are kept in `models/pre_refit_2026-11-23/`.
 
 ## Step 3 — Stage 2: closed-loop AD estimation (sized radiators)
 ```bash
@@ -78,7 +113,8 @@ AARHUS_MAXITER=60 uv run python aarhus_model/hydronic_param_est.py --building sk
   `skoven.yaml: hydronic_start/end`).
 - First derives the radiator sizing with `compute_winter_sizing()` (envelope heat
   demand + measured operating point → `Q_flow_nominal_sh`, fixed flow) and applies
-  it; then AD-estimates ECL310 `kp, Ti` + per-radiator `thermalMassHeatCapacity`
+  it; then AD-estimates ECL310 `kp` (bounded to [0.001, 0.06], the stable region of the
+  600 s loop; `Ti` fixed at 1800 s) + per-radiator `thermalMassHeatCapacity`
   against the four zone temps + the produced supply + return water,
   `method=("scipy","SLSQP","ad")`.
 - Output pickle: `models/skoven_hydronic_estimation/result.pickle`. The script
@@ -127,8 +163,11 @@ uv run python scripts/validation_plots.py
 - `--no-plots` for metrics only; `--no-consistency` to skip the spring check;
   `--envelope-only` for Stage 1 alone.
 
-Latest result (closed-loop AD fit + energy-balance sizing, **air loop ACTIVE at
-3 ACH**, winter window, warmup-trimmed; regenerate with Step 4):
+Latest result (2026-11-23, 8-week envelope re-fit; closed-loop AD fit + energy-balance
+sizing, **air loop ACTIVE at 3 ACH**, winter window, warmup-trimmed; regenerate with
+Step 4): Room A 2.53 / −0.08, B 3.63 / +2.69, C 2.54 / +0.90, D 5.45 / −3.21, supply
+water 9.08 / −1.35, return 6.14 / −0.95 (CV-RMSE / NMBE %); kp = 0.0516, radiator
+thermal mass ≈ 3 385 J/K. The table below is the previous (1-week envelope) result:
 
 | Signal | CV-RMSE (%) | NMBE (%) |
 | :-- | --: | --: |
@@ -154,18 +193,14 @@ return runs cold (NMBE −43 %) — the zone↔return tension (see Known limitat
 ## Acceptance criteria
 - **Stage 1 (envelope)**: per-zone indoor-T RMSE < 1.0 °C on the held-out window.
 - **Closed loop**: zone-T CV-RMSE within a few %, and the **produced** supply-water
-  temperature tracks the measured signal as a model output (CV-RMSE ≈ 20 %), i.e.
+  temperature tracks the measured signal as a model output (re-run 2026-11-16:
+  supply 9.1 % / −1.4 %, return 6.2 % / −1.0 % CV-RMSE / NMBE), i.e.
   the controller is not given the measured supply, only the set-point.
 
 ## Known limitations
-- **Zone↔return tension (cannot match both exactly).** With the envelope fixed and
-  the radiator UA + flow non-AD, the zone-temperature and return-water targets pull
-  the operating point in opposite directions. `compute_winter_sizing` sizes for the
-  ZONES (the control-relevant signal), holding them to ≈0.05 °C of the measured
-  mean; the return then runs cold (NMBE ≈ −43 %). Sizing for the return instead
-  would warm the zones by ≈0.6 °C and match the return — a real, documented
-  trade-off, not a tuning miss. Deeper fixes: make the radiator `UA` AD-calibratable
-  in Twin4Build, or pin the loop flow from the Varme meter `Volumen [m³]`.
+- **Zone↔return tension: resolved (2026-11-16).** It was the Twin4Build 10x UA bug,
+  not a physical trade-off. With the correct UA, the zone-match sizing also reproduces
+  the measured return (NMBE −1.0 %).
 - **Energy consistency can't be cleanly verified (data gap).** Space heating is a
   winter signal, but the district-heat meter (ends 2025-05-31) only overlaps the BMS
   water (begins 2025-03-30) in a shoulder window where the meter is near its noise
@@ -177,10 +212,10 @@ return runs cold (NMBE −43 %) — the zone↔return tension (see Known limitat
   sizing ties radiator output to the envelope demand, itself calibrated against
   Q_meter/4 in Jan 2025), not validated directly. A future re-export pinning the
   loop flow from the meter `Volumen [m³]` in a winter meter window would close this.
-- **PID gains hit their bounds** (kp→min, Ti→max): against the near-constant measured
-  set-point the fit prefers minimal controller action, leaving the produced supply
-  ~10 °C below set-point (NMBE −19 %). Acceptable for a baseline; revisit if the
-  supply tracking matters for the RL reward.
+- **PID Ti is fixed, not fitted.** A free fit drove Ti to its 60 s floor, a numerical
+  artefact: the model has no valve-actuator dynamics and the step is 600 s. At kp ≥ 0.1
+  the 600 s loop oscillates. A small ±150 W sawtooth remains in radiator power at very
+  low load.
 - **Provisional mappings** to confirm against the floor plan: rooms ↔ ReMoni
   sensors viben8/9/10/11; Skoven heat meter = `5344947`.
 - Space heating is a winter phenomenon; BMS water signals begin 2025-03-30, so the

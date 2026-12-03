@@ -5,13 +5,21 @@ The incumbent holds every setpoint (4 indoor + supply-air) constant at
 COMFORT_SETPOINT_C and runs the SAME supervisory cascade the RL policy uses
 (mean setpoint → outdoor-reset heating curve → ECL310 PID; economizer floor)
 with BOTH per-zone trims disabled — i.e. a conventional outdoor-compensated
-hydronic loop plus constant 3-ACH ventilation, the control strategy the RL
-agent is trying to beat. It is variant-independent, so one baseline run is
-comparable across the `air` and `hydronic` scenarios.
+hydronic loop plus constant design-rate ventilation (following the air-loop
+scenario's schedule), the control strategy the RL agent is trying to beat. It is
+variant-independent, so one baseline run is comparable across the `air` and
+`hydronic` scenarios.
+
+Every run appends its KPIs to a COMMITTED csv under results/ (logs/ and plots/
+are gitignored), so paper tables can be regenerated from git alone.
 
 Usage:
-    python use_case/baseline_eval.py            # baseline only
-    python use_case/baseline_eval.py --compare   # RL (best_model.zip) vs. baseline
+    python use_case/baseline_eval.py                       # baseline, season window
+    python use_case/baseline_eval.py --windows season,dec_30d --step-size 60
+    python use_case/baseline_eval.py --compare --seed 0    # RL best_model vs baseline
+    python use_case/baseline_eval.py --compare --air-scenario ach0p9_occupied \\
+        --policy-air-scenario ref_3ach_continuous          # re-evaluate a policy
+                                                           # trained on another scenario
 """
 import argparse
 import os
@@ -19,23 +27,20 @@ import os
 import numpy as np
 from stable_baselines3 import PPO
 
+from aarhus_model.air_loop import load_air_scenario, list_scenarios
 from use_case.model_eval import plot_results, aggregate_kpis, test_model_chunked
 from use_case.rl_config import (
-    PLOTS_DIR, COMFORT_SETPOINT_C, load_rl_windows,
-    dst_safe_chunks, VARIANTS, DEFAULT_VARIANT, variant_dirs,
+    COMFORT_SETPOINT_C, STEP_SIZE, dst_safe_chunks, VARIANTS, DEFAULT_VARIANT,
+    run_dirs, eval_windows, append_kpi_row, run_metadata, write_json, RESULTS_DIR,
 )
 from use_case.skoven_RL_control import build_env
 
-BASELINE_PLOTS_DIR = PLOTS_DIR + "_baseline"
+KPI_CSV = os.path.join(RESULTS_DIR, "kpis.csv")
 
 
 def _run_baseline_segment(env, action_norm, seg_start, seg_end, plots_dir, save_plots):
     """Run the constant-setpoint incumbent over one DST-safe segment on the
-    (already-built, reused) env. The supervisory cascade in
-    SupervisorySetpointGymSimulator turns the fixed setpoints into supply-water
-    (mean setpoint → heating curve → ECL310 PID), supply-air (with economizer
-    floor), and the per-room damper trim — so the baseline uses the SAME plant
-    path as the RL policy, just with a constant action."""
+    (already-built, reused) env."""
     episode_length = int((seg_end - seg_start).total_seconds() / env.unwrapped.step_size)
     env.unwrapped.random_start = False
     env.unwrapped.global_start_time = seg_start
@@ -54,55 +59,47 @@ def _run_baseline_segment(env, action_norm, seg_start, seg_end, plots_dir, save_
     return rewards, kpis
 
 
-def run_baseline(save_plots: bool = True, plots_dir: str = None,
-                  eval_start=None, eval_end=None):
-    """Incumbent baseline: hold every indoor-temp setpoint AND the supply-air
-    setpoint at COMFORT_SETPOINT_C (21 °C) and run the SAME supervisory cascade
-    the RL policy uses, for a like-for-like compare (mean setpoint → outdoor-
-    reset curve → ECL310 PID; economizer floor; per-room damper trim, which for
-    equal setpoints sits at its 3-ACH baseline).
+def _row(kind, air, window, step_size, kpis, **extra):
+    row = {"kind": kind, "air_scenario": air, "window": window, "step_size_s": step_size}
+    row.update(extra)
+    row.update({k: round(float(v), 4) for k, v in kpis.items()})
+    return row
 
-    eval_start/eval_end default to the shared config window (skoven.yaml) but
-    can be overridden for a quick smoke-sized run. DST-safe: splits the
-    window at any transition (rl_config.dst_safe_chunks) and aggregates KPIs
-    across segments, since a single continuous Twin4Build simulation cannot
-    cross a DST transition (see rl_config.py's dst_transition_instants
-    docstring for why).
-    """
-    if plots_dir is None:
-        plots_dir = BASELINE_PLOTS_DIR
 
-    if eval_start is None or eval_end is None:
-        _, _, eval_start, eval_end = load_rl_windows()
+def run_baseline(window: str = "season", air_scenario: str = None,
+                 step_size: int = STEP_SIZE, save_plots: bool = True, record: bool = True,
+                 supply_air_C: float = None):
+    """Incumbent baseline on a named eval window (rl_config.eval_windows).
 
-    # variant=None: the baseline sets its own lever flags rather than adopting a
-    # scenario's. The incumbent is identical for every scenario, so one baseline
-    # is directly comparable across all of them.
-    env = build_env(eval_start, eval_end, eval_mode=True,
-                    monitor_filename="baseline_monitor.csv", variant=None)
-    # Conventional incumbent: outdoor-reset hydronic + constant 3-ACH ventilation.
-    # BOTH per-zone trims off — dampers pinned at their 3-ACH position, radiator
-    # valves fully open at the sized flow. Per-zone authority is the RL
-    # controller's innovation, so the incumbent must have none of it.
+    supply_air_C overrides only the AHU supply-air setpoint (last action), e.g. 18
+    for the "supply air at its floor" rule — the constant the RL policy converges to.
+    Recorded as kind=baseline_sa<T> so it never mixes with the 21 °C incumbent."""
+    air = load_air_scenario(air_scenario)
+    start, end = eval_windows()[window]
+    dirs = run_dirs(DEFAULT_VARIANT, air.name)
+    kind = "baseline" if supply_air_C is None else f"baseline_sa{supply_air_C:g}"
+    plots_dir = os.path.join(dirs["plots_baseline"], f"{window}_{step_size}s"
+                             + ("" if supply_air_C is None else f"_sa{supply_air_C:g}"))
+
+    env = build_env(start, end, eval_mode=True, monitor_filename="baseline_monitor.csv",
+                    variant=None, air_scenario=air.name, step_size=step_size,
+                    log_dir=os.path.join(dirs["plots_baseline"], "monitor"))
+    # Conventional incumbent: BOTH per-zone trims off — dampers at the design
+    # (or setback) position, radiator valves at the sized fixed flow (0.77 open).
     env.unwrapped.simulator.damper_trim_enabled = False
     env.unwrapped.simulator.radiator_trim_enabled = False
 
-    # Constant incumbent action: every setpoint (4 indoor + supply-air) = 21 °C,
-    # mapped per-dimension into the NormalizedActionWrapper's [-1, 1] input using
-    # the physical action-space bounds.
+    # Constant action: every setpoint (4 indoor + supply-air) = 21 °C, mapped into
+    # the NormalizedActionWrapper's [-1, 1] input.
     low = env.unwrapped.action_space.low
     high = env.unwrapped.action_space.high
     target = np.full(low.shape, COMFORT_SETPOINT_C, dtype=np.float32)
-    action_norm = np.clip(
-        2.0 * (target - low) / (high - low) - 1.0, -1.0, 1.0
-    ).astype(np.float32)
-
-    chunks = dst_safe_chunks(eval_start, eval_end)
-    if len(chunks) > 1:
-        print(f"Eval window spans {len(chunks) - 1} DST transition(s) — "
-              f"running as {len(chunks)} segments and aggregating KPIs.")
+    if supply_air_C is not None:
+        target[-1] = supply_air_C   # policy_input_output.json: supply-air setpoint is last
+    action_norm = np.clip(2.0 * (target - low) / (high - low) - 1.0, -1.0, 1.0).astype(np.float32)
 
     kpi_list, weights = [], []
+    chunks = dst_safe_chunks(start, end)
     for i, (seg_start, seg_end) in enumerate(chunks):
         seg_dir = plots_dir if len(chunks) == 1 else f"{plots_dir}_seg{i}"
         _, kpis = _run_baseline_segment(env, action_norm, seg_start, seg_end,
@@ -110,130 +107,132 @@ def run_baseline(save_plots: bool = True, plots_dir: str = None,
         kpi_list.append(kpis)
         weights.append((seg_end - seg_start).total_seconds())
 
-    agg_kpis = aggregate_kpis(kpi_list, weights)
-    print("Baseline KPIs:", agg_kpis)
-    return agg_kpis
+    agg = aggregate_kpis(kpi_list, weights)
+    print(f"Baseline KPIs [{kind} / {air.name} / {window} / {step_size}s]:", agg)
+    if record:
+        append_kpi_row(KPI_CSV, _row(kind, air.name, window, step_size, agg,
+                                     variant="", run="", model="", train_air_scenario="",
+                                     train_steps=""))
+    return agg
 
 
-def _print_compare_table(baseline_kpis, rl_kpis):
-    print("\n=== RL vs. baseline ===")
-    # mode: "pct" -> "% saved" (lower better, energy/viol); "pp" -> percentage
-    # points (higher better, % in band); "degC" -> absolute °C delta (lower
-    # better, RMSE-to-target — a fraction of a % is meaningless for a temperature).
+def run_policy(model_path, window="season", variant=DEFAULT_VARIANT, air_scenario=None,
+               step_size=STEP_SIZE, plots_dir=None, run="", train_air_scenario=None,
+               record=True):
+    """Deterministic rollout of one PPO checkpoint on a named eval window."""
+    air = load_air_scenario(air_scenario)
+    start, end = eval_windows()[window]
+    log_dir = os.path.dirname(model_path)
+    env = build_env(start, end, eval_mode=True, monitor_filename="rl_eval_monitor.csv",
+                    variant=variant, log_dir=log_dir, air_scenario=air.name, step_size=step_size)
+    ppo_model = PPO.load(model_path, env=env, device="cpu")
+    name = os.path.basename(model_path)
+    print(f"Evaluating {name} ({ppo_model.num_timesteps} training steps) on "
+          f"{air.name}/{window}/{step_size}s")
+    _, kpis = test_model_chunked(env, ppo_model, eval_start=start, eval_end=end,
+                                 plots_dir=plots_dir)
+    if record:
+        append_kpi_row(KPI_CSV, _row("rl", air.name, window, step_size, kpis,
+                                     variant=variant, run=run, model=name,
+                                     train_air_scenario=train_air_scenario or air.name,
+                                     train_steps=ppo_model.num_timesteps))
+    return kpis
+
+
+def _print_compare_table(b, r, label="RL"):
+    print(f"\n=== {label} vs. baseline ===")
     rows = [
-        ("heating_energy_kWh", "Heating energy (kWh)", "pct"),
+        ("total_energy_kWh", "TOTAL energy (kWh)", "pct"),
+        ("heating_energy_kWh", "Radiator energy (kWh)", "pct"),
         ("ahu_energy_kWh", "AHU energy (kWh)", "pct"),
-        ("comfort_degree_hours", "Comfort viol. (degC*h)", "pct"),
+        ("ahu_share_pct", "AHU share of total (%)", "pp"),
+        ("comfort_degree_hours", "Comfort viol. (degC*h)", "abs"),
         ("comfort_pct_in_band", "Time in comfort band (%)", "pp"),
-        ("comfort_rmse_target", "Temp RMSE vs 21degC (degC)", "degC"),
+        ("comfort_rmse_target", "Temp RMSE vs 21degC (degC)", "abs"),
+        ("supply_air_mean_C", "Supply-air mean (degC)", "abs"),
+        ("coil_saturated_hours", "Coil at capacity (h)", "abs"),
     ]
-    print(f"{'metric':28s}{'baseline':>14s}{'RL':>14s}{'change':>16s}")
-    for key, label, mode in rows:
-        b, r = baseline_kpis[key], rl_kpis[key]
+    print(f"{'metric':30s}{'baseline':>12s}{'RL':>12s}{'change':>16s}")
+    for key, name, mode in rows:
+        bv, rv = b[key], r[key]
         if mode == "pct":
-            change = 100.0 * (b - r) / b if b != 0 else float("nan")
-            change_str = f"{change:+.1f}% saved"
+            ch = f"{100.0 * (bv - rv) / bv:+.1f}% saved" if bv else "n/a"
         elif mode == "pp":
-            change_str = f"{r - b:+.1f} pp"
-        else:  # degC — absolute delta, negative = closer to target
-            change_str = f"{r - b:+.2f} degC"
-        print(f"{label:28s}{b:14.2f}{r:14.2f}{change_str:>16s}")
-
-    total_b = baseline_kpis["heating_energy_kWh"] + baseline_kpis["ahu_energy_kWh"]
-    total_r = rl_kpis["heating_energy_kWh"] + rl_kpis["ahu_energy_kWh"]
-    print(f"{'TOTAL energy (kWh)':28s}{total_b:14.2f}{total_r:14.2f}"
-          f"{100.0*(total_b-total_r)/total_b:+15.1f}%")
-
-    # Gate on TOTAL energy, never on the heating term alone: the agent can cut
-    # radiator heat while shifting the load to the AHU coil, so a heating-only
-    # test certifies a PASS for a policy that burns far more energy overall.
-    energy_ok = total_r <= total_b
-    comfort_ok = rl_kpis["comfort_pct_in_band"] >= baseline_kpis["comfort_pct_in_band"] - 1.0
-    if energy_ok and comfort_ok:
-        print("Acceptance: RL uses <= baseline TOTAL energy at no worse comfort. PASS")
-    else:
-        print("Acceptance: RL does not clearly dominate the baseline — "
-              "report as a documented energy/comfort trade-off.")
+            ch = f"{rv - bv:+.1f} pp"
+        else:
+            ch = f"{rv - bv:+.2f}"
+        print(f"{name:30s}{bv:12.2f}{rv:12.2f}{ch:>16s}")
+    energy_ok = r["total_energy_kWh"] <= b["total_energy_kWh"]
+    comfort_ok = r["comfort_pct_in_band"] >= b["comfort_pct_in_band"] - 1.0
+    print("Acceptance:", "PASS (<= baseline total energy at no worse comfort)"
+          if energy_ok and comfort_ok else "trade-off / not dominant")
 
 
-def compare(model_paths=None, variant=DEFAULT_VARIANT):
-    """Run the rule-based baseline once, then evaluate each RL checkpoint in
-    `model_paths` on the identical eval window and print a savings table for each.
-    Evaluating several checkpoints (e.g. best_model + the converged final model +
-    late checkpoints) confirms a result is robust, not an artifact of a single
-    noisy best-model selection. Defaults to [<variant>/best_model.zip].
+def compare(windows=("season",), variant=DEFAULT_VARIANT, air_scenario=None,
+            policy_air_scenario=None, seed=0, tag=None, models=None, step_size=STEP_SIZE):
+    """Baseline vs RL checkpoint(s) on each named window, all under `air_scenario`.
 
-    `variant` selects which per-zone levers the policy's setpoints reach — it MUST
-    match the scenario the checkpoint was trained on, or the policy is scored on a
-    plant it never saw. The baseline is variant-independent (both trims off).
-    """
-    dirs = variant_dirs(variant)
-    if model_paths is None:
-        model_paths = [os.path.join(dirs["log"], "best_model.zip")]
+    The policy is taken from the run trained on `policy_air_scenario` (default:
+    the same scenario). Passing a different one is the sensitivity analysis'
+    Tier-A re-evaluation: a policy trained on one air-loop assumption scored on
+    another (out of distribution by design)."""
+    air = load_air_scenario(air_scenario)
+    train_air = load_air_scenario(policy_air_scenario or air.name)
+    dirs = run_dirs(variant, train_air.name, seed=seed, tag=tag)
+    if models is None:
+        models = ["best_model.zip"]
+    model_paths = [m if (os.path.isabs(m) or os.path.exists(m)) else os.path.join(dirs["log"], m)
+                   for m in models]
+    run = os.path.relpath(dirs["log"], os.path.dirname(os.path.dirname(os.path.dirname(dirs["log"]))))
 
-    print(f"=== Rule-based baseline (outdoor-reset curve) — incumbent, "
-          f"variant-independent ===")
-    baseline_kpis = run_baseline(save_plots=True, plots_dir=dirs["plots_baseline"])
-
-    _, _, eval_start, eval_end = load_rl_windows()
     results = {}
-    for i, model_path in enumerate(model_paths):
-        name = os.path.basename(model_path)
-        print(f"\n=== RL policy [{name}] — scenario '{variant}' ===")
-        env = build_env(eval_start, eval_end, eval_mode=True,
-                        monitor_filename="rl_eval_monitor.csv",
-                        variant=variant, log_dir=dirs["log"])
-        ppo_model = PPO.load(model_path, env=env, device="cpu")
-        print(f"Evaluating {name} ({ppo_model.num_timesteps} training steps)")
-        # Only the first model writes the trajectory plots (avoids overwriting).
-        _, rl_kpis = test_model_chunked(
-            env, ppo_model, plots_dir=(dirs["plots"] if i == 0 else None))
-        _print_compare_table(baseline_kpis, rl_kpis)
-        results[name] = rl_kpis
-
-    if len(results) > 1:
-        print("\n=== ROBUSTNESS SUMMARY across checkpoints ===")
-        tb = baseline_kpis["heating_energy_kWh"] + baseline_kpis["ahu_energy_kWh"]
-        print(f"{'checkpoint':26s}{'heat kWh':>10s}{'AHU kWh':>10s}"
-              f"{'total kWh':>11s}{'vs base':>9s}{'RMSE':>7s}{'%band':>7s}")
-        print(f"{'baseline':26s}{baseline_kpis['heating_energy_kWh']:10.0f}"
-              f"{baseline_kpis['ahu_energy_kWh']:10.0f}{tb:11.0f}{'—':>9s}"
-              f"{baseline_kpis['comfort_rmse_target']:7.2f}"
-              f"{baseline_kpis['comfort_pct_in_band']:7.1f}")
-        for name, k in results.items():
-            t = k["heating_energy_kWh"] + k["ahu_energy_kWh"]
-            print(f"{name:26s}{k['heating_energy_kWh']:10.0f}{k['ahu_energy_kWh']:10.0f}"
-                  f"{t:11.0f}{100.0*(tb-t)/tb:+8.1f}%{k['comfort_rmse_target']:7.2f}"
-                  f"{k['comfort_pct_in_band']:7.1f}")
-
-    return baseline_kpis, results
+    for window in windows:
+        base = run_baseline(window, air.name, step_size=step_size)
+        for i, mp in enumerate(model_paths):
+            pdir = os.path.join(dirs["plots"], f"eval_{air.name}_{window}_{step_size}s") if i == 0 else None
+            k = run_policy(mp, window, variant, air.name, step_size, plots_dir=pdir,
+                           run=run, train_air_scenario=train_air.name)
+            _print_compare_table(base, k, label=f"{os.path.basename(mp)} [{window}]")
+            results[(window, os.path.basename(mp))] = (base, k)
+    write_json(os.path.join(dirs["results"], f"compare_{air.name}_{step_size}s.json"),
+               run_metadata(kind="compare", air_scenario=air.to_dict(),
+                            policy_air_scenario=train_air.name, variant=variant, seed=seed,
+                            models=models, step_size=step_size,
+                            results={f"{w}|{m}": {"baseline": b, "rl": r}
+                                     for (w, m), (b, r) in results.items()}))
+    return results
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--compare", action="store_true",
-                         help="Also evaluate best_model.zip and print the RL-vs-baseline table")
+                        help="Also evaluate RL checkpoint(s) and print RL-vs-baseline tables")
+    parser.add_argument("--windows", default="season",
+                        help="Comma-separated eval windows (season, dec_4d, dec_30d)")
+    parser.add_argument("--step-size", type=int, default=STEP_SIZE,
+                        help="Control/sim step [s]; must divide 600 (e.g. 60)")
+    parser.add_argument("--air-scenario", choices=list_scenarios(), default=None,
+                        help="Air-loop scenario of the PLANT being simulated")
+    parser.add_argument("--policy-air-scenario", choices=list_scenarios(), default=None,
+                        help="Air-loop scenario the POLICY was trained on (default: same)")
+    parser.add_argument("--variant", choices=sorted(VARIANTS), default=DEFAULT_VARIANT)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--tag", default=None)
+    parser.add_argument("--supply-air-C", type=float, default=None,
+                        help="Baseline only: hold the AHU supply-air setpoint at this value "
+                             "instead of 21 °C (e.g. 18 = the floor the RL policy uses)")
     parser.add_argument("--models", default=None,
-                         help="Comma-separated RL checkpoint paths to evaluate against one "
-                              "baseline run (default: <variant>/best_model.zip). Use to confirm a "
-                              "result across best_model + the converged final + late checkpoints.")
-    parser.add_argument("--variant", choices=sorted(VARIANTS), default=DEFAULT_VARIANT,
-                         help="Scenario the checkpoints were TRAINED on — must match, or the "
-                              "policy is scored on a plant it never saw.")
+                        help="Comma-separated checkpoints (default best_model.zip); bare names "
+                             "resolve inside the run's log dir")
     args = parser.parse_args()
+    windows = [w.strip() for w in args.windows.split(",") if w.strip()]
 
     if args.compare:
-        model_paths = None
-        if args.models:
-            # Accept absolute paths, paths that already resolve from the CWD
-            # (e.g. checkpoints/... or use_case/logs/...), or bare filenames in the
-            # variant's log dir (best_model.zip). Only bare names are joined.
-            _vlog = variant_dirs(args.variant)["log"]
-            model_paths = [
-                p if (os.path.isabs(p) or os.path.exists(p))
-                else os.path.join(_vlog, p)
-                for p in args.models.split(",")
-            ]
-        compare(model_paths, variant=args.variant)
+        compare(windows, variant=args.variant, air_scenario=args.air_scenario,
+                policy_air_scenario=args.policy_air_scenario, seed=args.seed, tag=args.tag,
+                models=args.models.split(",") if args.models else None,
+                step_size=args.step_size)
     else:
-        run_baseline(plots_dir=variant_dirs(args.variant)["plots_baseline"])
+        for w in windows:
+            run_baseline(w, args.air_scenario, step_size=args.step_size,
+                         supply_air_C=args.supply_air_C)

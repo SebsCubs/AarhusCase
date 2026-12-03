@@ -29,6 +29,7 @@ sys.path.append(MAIN_DIR)
 from aarhus_model.skoven_model import load_model_and_params, ZONES
 from use_case.rl_config import (
     POLICY_CONFIG_PATH, PLOTS_DIR, COMFORT_SETPOINT_C, COMFORT_MIN_C, COMFORT_MAX_C,
+    COMFORT_UNOCC_MIN_C, COMFORT_UNOCC_MAX_C,
     comfort_bands_for_index, load_rl_windows, dst_safe_chunks,
 )
 
@@ -50,6 +51,9 @@ def aggregate_kpis(kpi_list: list, weights: list) -> dict:
             out[key] = sum(k[key] for k in kpi_list)
         else:
             out[key] = sum(k[key] * w for k, w in zip(kpi_list, weights)) / total_w
+    # Ratios must be recomputed from the summed energies, not time-averaged.
+    if out.get("total_energy_kWh"):
+        out["ahu_share_pct"] = 100.0 * out["ahu_energy_kWh"] / out["total_energy_kWh"]
     return out
 
 
@@ -200,8 +204,8 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
     sim_times = _dt_index(simulator)
     dt_hours = _step_hours(sim_times)
 
-    # Comfort band per simulation step — flat [18,24] °C at every hour (see
-    # rl_config, the single source of truth shared with the reward).
+    # Comfort band per simulation step — [18,24] occupied, relaxed when
+    # unoccupied (rl_config, the single source of truth shared with the reward).
     band_lo, band_hi = comfort_bands_for_index(sim_times)
 
     # --- Per-room temperature vs the comfort band ---
@@ -214,9 +218,10 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
 
         plt.figure(figsize=(12, 6))
         plt.plot(temp.index, temp.values, label="Indoor Temperature", linewidth=2)
-        plt.axhline(COMFORT_MIN_C, linestyle="--", color="tab:blue",
-                    label=f"Comfort band [{COMFORT_MIN_C:g},{COMFORT_MAX_C:g}]")
-        plt.axhline(COMFORT_MAX_C, linestyle="--", color="tab:blue")
+        n_b = min(len(sim_times), len(band_lo))
+        plt.step(sim_times[:n_b], band_lo[:n_b], where="post", linestyle="--",
+                 color="tab:blue", label="Comfort band (occupancy-dependent)")
+        plt.step(sim_times[:n_b], band_hi[:n_b], where="post", linestyle="--", color="tab:blue")
         plt.title(f"{zone_id} — Temperature")
         plt.xlabel("Time")
         plt.ylabel("Temperature (°C)")
@@ -234,7 +239,8 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
     #     diagnostic only (the reward has no target-temperature term) — it shows
     #     how far a policy drifts from the conventional operating point even when
     #     the band KPIs read 100%/0 for everything inside the band. ---
-    print(f"\n--- Comfort KPIs (band [{COMFORT_MIN_C:g},{COMFORT_MAX_C:g}] °C) ---")
+    print(f"\n--- Comfort KPIs (band [{COMFORT_MIN_C:g},{COMFORT_MAX_C:g}] °C occupied, "
+          f"[{COMFORT_UNOCC_MIN_C:g},{COMFORT_UNOCC_MAX_C:g}] °C unoccupied) ---")
     total_degree_hours = 0.0
     total_in_band_frac = []
     zone_rmse_target = []
@@ -283,9 +289,13 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
 
     # --- AHU fan + coil power ---
     ahu_energy_kWh = 0.0
+    fan_energy_kWh = 0.0
+    coil_heating_kWh = 0.0
+    coil_saturated_hours = 0.0
     try:
         fan_power = _hist(simulator, "vent_power_sensor", "measuredValue")
-        ahu_energy_kWh += float(np.sum(fan_power) * dt_hours / 1000.0)
+        fan_energy_kWh = float(np.sum(fan_power) * dt_hours / 1000.0)
+        ahu_energy_kWh += fan_energy_kWh
         print(f"Mean fan power: {np.mean(fan_power):.1f} W")
         plt.figure(figsize=(12, 6))
         plt.plot(sim_times[: len(fan_power)], fan_power, label="Fan Power", linewidth=2)
@@ -308,7 +318,14 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
     coil_cooling_kWh = 0.0
     if "supply_heating_coil" in simulator.model.components:
         coil_heating = _hist(simulator, "supply_heating_coil", "heatingPower")
-        ahu_energy_kWh += float(np.sum(coil_heating) * dt_hours / 1000.0)
+        coil_heating_kWh = float(np.sum(coil_heating) * dt_hours / 1000.0)
+        ahu_energy_kWh += coil_heating_kWh
+        # Hours at the coil capacity limit (air-loop scenarios with a cap; the
+        # supervisory simulator clamps heatingPower to coil_cap_W).
+        cap = getattr(simulator, "coil_cap_W", None)
+        if cap is not None:
+            coil_saturated_hours = float(np.sum(coil_heating >= cap * (1 - 1e-6)) * dt_hours)
+            print(f"Coil capacity {cap/1000:.2f} kW: saturated {coil_saturated_hours:.1f} h")
         print(f"Mean coil heating power: {np.mean(coil_heating):.1f} W")
 
         # Reported separately, never folded into the AHU total: the coil is
@@ -323,11 +340,18 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
               f"(idealized free cooling — diagnostic only, not in AHU total)")
     print(f"Total AHU energy (fan+coil heating): {ahu_energy_kWh:.2f} kWh")
 
-    # --- Supply water temperature ---
+    # --- Supply water / supply air temperature (mechanism diagnostics) ---
+    supply_water_mean = float("nan")
+    supply_air_mean = float("nan")
     try:
         supply_T = _hist(simulator, "ecl310_TSupHea_y", "measuredValue")
+        supply_water_mean = float(np.mean(supply_T))
         print(f"\nSupply water temp: mean {np.mean(supply_T):.1f} °C, "
               f"peak {np.max(supply_T):.1f} °C")
+    except KeyError:
+        pass
+    try:
+        supply_air_mean = float(np.mean(_hist(simulator, "vent_supply_air_temp_sensor", "measuredValue")))
     except KeyError:
         pass
 
@@ -390,9 +414,17 @@ def plot_results(simulator: tb.Simulator, rewards=None, plotting_stepSize=600,
         plt.close()
         print(f"\nMean reward: {rewards_arr.mean():.4f}")
 
+    total_energy_kWh = heating_energy_kWh + ahu_energy_kWh
     return {
+        "total_energy_kWh": total_energy_kWh,
         "heating_energy_kWh": heating_energy_kWh,
         "ahu_energy_kWh": ahu_energy_kWh,
+        "fan_energy_kWh": fan_energy_kWh,
+        "coil_heating_kWh": coil_heating_kWh,
+        "ahu_share_pct": 100.0 * ahu_energy_kWh / total_energy_kWh if total_energy_kWh else float("nan"),
+        "coil_saturated_hours": coil_saturated_hours,
+        "supply_air_mean_C": supply_air_mean,
+        "supply_water_mean_C": supply_water_mean,
         "ahu_coil_cooling_kWh": coil_cooling_kWh,
         "comfort_degree_hours": total_degree_hours,
         "comfort_pct_in_band": float(np.mean(total_in_band_frac)),

@@ -37,9 +37,11 @@ from aarhus_model.skoven_model import (
     zone_air_capacitance,
 )
 
+ZONE_AREAS = {z: cfg["floor_area_m2"] for z, cfg in ZONES.items()}
+
 TZ = "Europe/Copenhagen"
 CONFIG_DIR = os.path.join(SCRIPT_DIR, "..", "use_case", "building_configs")
-STEP_SIZE = 600  # seconds
+STEP_SIZE = 1800  # seconds; AD memory grows with the step count (8 weeks at 600 s > 6 GB)
 
 # Per-zone INDEPENDENT ("private") parameters: (attr, x0, lb, ub).
 # C_air x0 is overridden per-zone from the zone air volume (see run_estimation).
@@ -74,13 +76,36 @@ def _window(building: str):
     return start, end
 
 
-def run_estimation(building: str = "skoven", step: int = STEP_SIZE):
-    start, end = _window(building)
+# Physically bounded variant (--bounds physical). The 7-day fit with the wide
+# bounds above parked room D in a degenerate corner (5.5 W/K to outdoors, a 37 m²
+# solar aperture onto a 5e8 J/K wall): invisible inside one week, but in a
+# multi-week free run its wall integrates the rising Feb/Mar sun and room D runs
+# away (+35 °C by late March, scripts/envelope_longrun_check.py). These bounds
+# cap the solar apertures at a fraction of floor area (glazing ~20 % of floor ×
+# g ~0.6) and the wall time constant at a few weeks.
+def physical_bounds(zone_id: str) -> dict:
+    area = ZONE_AREAS[zone_id]
+    return {
+        "C_wall": (1e5, 2e8),
+        "R_out": (1e-3, 0.1),          # UA to outdoors >= 10 W/K per room
+        "f_wall": (0.0, 0.12 * area),  # effective solar aperture [m²]
+        "f_air": (0.0, 0.12 * area),
+    }
+
+
+def run_estimation(building: str = "skoven", step: int = STEP_SIZE, start=None, end=None,
+                   bounds: str = "physical", out: str = None, model_id: str = "skoven_envelope_only"):
+    w_start, w_end = _window(building)
+    tz = gettz(TZ)
+    start = datetime.datetime.fromisoformat(start).replace(tzinfo=tz) if start else w_start
+    end = datetime.datetime.fromisoformat(end).replace(tzinfo=tz) if end else w_end
+    out = out or ENVELOPE_RESULT_PICKLE
     maxiter = int(os.environ.get("AARHUS_MAXITER", 60))
-    print(f"Stage 1 — Envelope estimation: {start} -> {end} (maxiter={maxiter})")
+    print(f"Stage 1 — Envelope estimation: {start} -> {end} (maxiter={maxiter}, "
+          f"bounds={bounds}, out={out})")
 
     model = get_model(
-        id="skoven_envelope_only",
+        id=model_id,
         fcn_=make_envelope_fcn(calibration_mode=True),
         calibration_mode=True,
     )
@@ -94,6 +119,9 @@ def run_estimation(building: str = "skoven", step: int = STEP_SIZE):
             # estimator starts at the physical prior instead of a uniform guess.
             if attr == "C_air":
                 x0 = zone_air_capacitance(zone_id)
+            if bounds == "physical" and attr in physical_bounds(zone_id):
+                lb, ub = physical_bounds(zone_id)[attr]
+                x0 = min(max(x0, lb), ub)
             parameters.append((zone, attr, x0, lb, ub, "private"))
 
     # C_int / R_int shared: a single value tied across all four zones.
@@ -124,19 +152,32 @@ def run_estimation(building: str = "skoven", step: int = STEP_SIZE):
         end_time=end,
         step_size=step,
         method=("scipy", "SLSQP", "ad"),
-        options={"maxiter": maxiter},
+        # AARHUS_FAST=1: Twin4Build's single-shooting rollout of the composed
+        # one-step map. The object-graph objective holds per-component history
+        # for the whole window and ran out of memory (>5 GB) on multi-week fits.
+        options={"maxiter": maxiter, "fast": os.environ.get("AARHUS_FAST", "1") == "1"},
     )
 
     src = estimator.result_savedir_pickle
-    os.makedirs(os.path.dirname(ENVELOPE_RESULT_PICKLE), exist_ok=True)
-    shutil.copy(src, ENVELOPE_RESULT_PICKLE)
-    model.load_estimation_result(ENVELOPE_RESULT_PICKLE)
-    print(f"Stage 1 complete. Result: {ENVELOPE_RESULT_PICKLE}")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.copy(src, out)
+    model.load_estimation_result(out)
+    print(f"Stage 1 complete. Result: {out}")
     return model
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--building", default="skoven")
+    parser.add_argument("--start", default=None, help="YYYY-MM-DD (default: skoven.yaml)")
+    parser.add_argument("--end", default=None)
+    parser.add_argument("--bounds", choices=["wide", "physical"], default="physical")
+    parser.add_argument("--out", default=None, help="pickle path (default: the production one)")
+    parser.add_argument("--step", type=int, default=STEP_SIZE,
+                        help="seconds; AD memory scales with the step count (8 weeks at "
+                             "600 s needs >6 GB, use 1800 s)")
+    parser.add_argument("--model-id", default="skoven_envelope_only",
+                        help="distinct ids let two fits run side by side")
     args = parser.parse_args()
-    run_estimation(building=args.building)
+    run_estimation(building=args.building, step=args.step, start=args.start, end=args.end,
+                   bounds=args.bounds, out=args.out, model_id=args.model_id)

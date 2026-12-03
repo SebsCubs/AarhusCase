@@ -20,6 +20,9 @@ POLICY_CONFIG_PATH = os.path.join(SCRIPT_DIR, "policy_input_output.json")
 BUILDING_CONFIG_PATH = os.path.join(SCRIPT_DIR, "building_configs", "skoven.yaml")
 LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
 PLOTS_DIR = os.path.join(SCRIPT_DIR, "plots")
+# Small, COMMITTED run summaries (run_config.json, kpis.csv). logs/ and plots/
+# are gitignored, so anything a paper table depends on must also land here.
+RESULTS_DIR = os.path.join(ROOT_DIR, "results")
 
 STEP_SIZE = 600        # seconds
 EPISODE_STEPS = int(3600 * 24 * 5 / STEP_SIZE)   # 5-day episodes
@@ -60,58 +63,168 @@ VARIANTS = {
 DEFAULT_VARIANT = "hydronic"
 
 
-def variant_dirs(variant: str) -> dict:
-    """Per-variant output paths, so concurrent scenario runs cannot clobber each
-    other's checkpoints, tensorboard, monitors or plots."""
+def run_dirs(variant: str, air_scenario: str, seed: int = 0, tag: str = None) -> dict:
+    """Output paths for one training run, scoped by plant variant, air-loop
+    scenario and seed (plus an optional tag), so parallel runs never clobber
+    each other:
+        logs/<variant>/<air_scenario>/seed<N>[_<tag>]/
+        plots/<variant>/<air_scenario>/seed<N>[_<tag>]/
+        results/rl/<variant>/<air_scenario>/seed<N>[_<tag>]/   (committed)
+    The rule-based baseline is variant-independent, so it gets
+        plots/baseline/<air_scenario>/, results/baseline/<air_scenario>/."""
     if variant not in VARIANTS:
         raise ValueError(f"unknown variant {variant!r}; expected one of {sorted(VARIANTS)}")
-    log = os.path.join(LOG_DIR, variant)
+    run = f"seed{seed}" + (f"_{tag}" if tag else "")
+    rel = os.path.join(variant, air_scenario, run)
     return {
-        "log": log,
-        "checkpoints": os.path.join(log, "checkpoints"),
-        "plots": os.path.join(SCRIPT_DIR, f"plots_{variant}"),
-        "plots_baseline": os.path.join(SCRIPT_DIR, f"plots_baseline_{variant}"),
+        "log": os.path.join(LOG_DIR, rel),
+        "checkpoints": os.path.join(LOG_DIR, rel, "checkpoints"),
+        "plots": os.path.join(PLOTS_DIR, rel),
+        "results": os.path.join(RESULTS_DIR, "rl", rel),
+        "plots_baseline": os.path.join(PLOTS_DIR, "baseline", air_scenario),
+        "results_baseline": os.path.join(RESULTS_DIR, "baseline", air_scenario),
     }
 
+
+def eval_windows() -> dict:
+    """Named eval windows {name: (start, end)}: `season` (eval_start..eval_end)
+    plus skoven.yaml's eval_subwindows."""
+    cfg = load_building_config()
+    tz = gettz(TZ)
+
+    def parse(s):
+        return datetime.datetime.combine(datetime.date.fromisoformat(s), datetime.time.min, tzinfo=tz)
+
+    out = {"season": (parse(cfg["eval_start"]), parse(cfg["eval_end"]))}
+    for name, (a, b) in (cfg.get("eval_subwindows") or {}).items():
+        out[name] = (parse(a), parse(b))
+    return out
+
+
+def _git_sha(path: str) -> dict:
+    import subprocess
+    try:
+        sha = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"],
+                                    capture_output=True, text=True).stdout.strip())
+        return {"sha": sha, "dirty": dirty}
+    except Exception as e:  # noqa: BLE001
+        return {"sha": None, "error": str(e)}
+
+
+def run_metadata(**extra) -> dict:
+    """Provenance for a run: code + Twin4Build commits, timestamp, plus caller
+    fields (hyperparameters, scenario, windows...). Written as run_config.json."""
+    import platform
+    import twin4build
+    t4b_dir = os.path.dirname(os.path.dirname(os.path.abspath(twin4build.__file__)))
+    meta = {
+        "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "aarhuscase": _git_sha(ROOT_DIR),
+        "twin4build": _git_sha(t4b_dir),
+        "python": platform.python_version(),
+    }
+    meta.update(extra)
+    return meta
+
+
+def write_json(path: str, obj) -> None:
+    import json
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(obj, f, indent=2, default=str)
+
+
+def append_kpi_row(csv_path: str, row: dict) -> None:
+    """Append one KPI row to a committed results CSV (header on first write)."""
+    import csv
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    new = not os.path.exists(csv_path)
+    with open(csv_path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(row))
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
 # ---------------------------------------------------------------------------
-# Comfort band — FLAT [COMFORT_MIN_C, COMFORT_MAX_C] = [18, 24] °C.
+# Comfort band — OCCUPANCY-DEPENDENT, from skoven.yaml `comfort:`.
 #
 # Comfort is a RANGE, not a fixed point: the supervisory RL controller emits
 # per-room indoor-temperature setpoints and is only asked to keep every room
-# inside this band while minimising energy. Excursions BELOW the min and ABOVE
+# inside the band while minimising energy. Excursions BELOW the min and ABOVE
 # the max are both penalised (two-sided); anywhere inside the band costs zero
 # comfort, so the only gradient inside is "use less energy".
 #
-# This is the single source of truth for the band, shared by:
+#   occupied   (air_loop.occupied_hours, Mon–Fri 06:30–17:00 placeholder): [18, 24] °C
+#   unoccupied (nights + weekends):                                       [16, 26] °C
+#
+# The relaxed unoccupied band lets a policy set back at night instead of being
+# charged for an empty building; its 16 °C floor bounds the morning recovery.
+# The occupied hours are the SAME ones the air-loop "occupied" schedules use
+# (one definition in skoven.yaml). The band applies under every air scenario:
+# it describes occupants, not the AHU. The policy observes time_of_day and
+# day_of_week, so the schedule is learnable.
+#
+# Single source of truth for the band, shared by:
 #   - the reward       (skoven_RL_control.SkovenGymEnv.get_reward)
 #   - the KPIs         (model_eval.plot_results)
 #   - the baseline     (baseline_eval, via the shared plot_results KPIs)
 # so the three cannot drift apart.
-#
-# The band was previously TIME-OF-DAY dependent (tight [19,24] by day, wide
-# [12,30] at night for setback tolerance). It is now flat and time-invariant:
-# the same band applies at every hour, which also means the reward no longer
-# needs the datetime of the step. The comfort_band_for_* helpers below are kept
-# (same signatures) so the reward/KPI/baseline call sites are unchanged — they
-# now simply ignore the time argument.
-COMFORT_MIN_C = 18.0
-COMFORT_MAX_C = 24.0
+def _comfort_cfg() -> dict:
+    with open(BUILDING_CONFIG_PATH) as f:
+        cfg = yaml.safe_load(f)
+    c = cfg.get("comfort", {})
+    oh = cfg["air_loop"]["occupied_hours"]
+    return {
+        "occupied": tuple(float(v) for v in c.get("occupied_band_C", (18.0, 24.0))),
+        "unoccupied": tuple(float(v) for v in c.get("unoccupied_band_C", (18.0, 24.0))),
+        "weekdays": tuple(int(d) for d in oh["weekdays"]),
+        "start": datetime.time.fromisoformat(oh["start"]),
+        "end": datetime.time.fromisoformat(oh["end"]),
+    }
+
+
+_COMFORT = _comfort_cfg()
+COMFORT_MIN_C, COMFORT_MAX_C = _COMFORT["occupied"]                 # occupied band
+COMFORT_UNOCC_MIN_C, COMFORT_UNOCC_MAX_C = _COMFORT["unoccupied"]   # nights/weekends
 # Kept as the baseline target / plot reference (a sensible operating point
 # inside the band); the reward itself has no target-temperature term.
 COMFORT_SETPOINT_C = 21.0
 
 
+def is_occupied_time(dt) -> bool:
+    """Building occupied at `dt` (tz-aware → converted to Copenhagen local time;
+    naive → taken as local). None → occupied (conservative)."""
+    if dt is None:
+        return True
+    if getattr(dt, "tzinfo", None) is not None:
+        dt = dt.astimezone(gettz(TZ))
+    return (dt.weekday() in _COMFORT["weekdays"]
+            and _COMFORT["start"] <= dt.time() < _COMFORT["end"])
+
+
 def comfort_band_for_datetime(dt) -> tuple:
-    """(min, max) comfort bounds [°C]. Flat band — `dt` is ignored."""
-    return COMFORT_MIN_C, COMFORT_MAX_C
+    """(min, max) comfort bounds [°C] at `dt`."""
+    return _COMFORT["occupied"] if is_occupied_time(dt) else _COMFORT["unoccupied"]
 
 
 def comfort_bands_for_index(index):
-    """Vectorised (min_arr, max_arr) comfort bounds [°C] for a pandas
-    DatetimeIndex. Flat band, so both arrays are constant — kept as arrays so
-    the eval/baseline KPI code can score a whole trajectory elementwise."""
-    n = len(index)
-    return np.full(n, COMFORT_MIN_C), np.full(n, COMFORT_MAX_C)
+    """Vectorised (min_arr, max_arr) comfort bounds [°C] for a DatetimeIndex."""
+    occ = np.array([is_occupied_time(t.to_pydatetime()) for t in index], dtype=bool)
+    lo = np.where(occ, _COMFORT["occupied"][0], _COMFORT["unoccupied"][0])
+    hi = np.where(occ, _COMFORT["occupied"][1], _COMFORT["unoccupied"][1])
+    return lo, hi
+
+
+def comfort_spec() -> dict:
+    """Comfort definition for run metadata."""
+    return {"occupied_band_C": list(_COMFORT["occupied"]),
+            "unoccupied_band_C": list(_COMFORT["unoccupied"]),
+            "occupied_weekdays": list(_COMFORT["weekdays"]),
+            "occupied_hours": [_COMFORT["start"].strftime("%H:%M"),
+                               _COMFORT["end"].strftime("%H:%M")]}
 
 
 def load_building_config() -> dict:

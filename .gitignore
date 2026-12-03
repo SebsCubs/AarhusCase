@@ -53,3 +53,10 @@ generated_files/
 plots/
 plots_*/
 logs/
+
+# Large regenerable result data (re-create with scripts/export_timeseries.py / calibration runs)
+results/**/timeseries/
+results/calibration/*.log
+
+# Windows download metadata
+*:Zone.Identifier

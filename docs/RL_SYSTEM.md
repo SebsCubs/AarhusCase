@@ -12,7 +12,7 @@ The agent emits **setpoints**, not actuator commands — 5 continuous actions
 (`use_case/policy_input_output.json`):
 
 - 4 per-room indoor-temperature setpoints `{zone}_indoor_temp_setpoint` (18–26 °C)
-- 1 global AHU supply-air-temperature setpoint `supply_air_temp_setpoint_sensor` (14–30 °C)
+- 1 global AHU supply-air-temperature setpoint `supply_air_temp_setpoint_sensor` (18–30 °C)
 
 `SupervisorySetpointGymSimulator` (`use_case/skoven_RL_control.py`) turns these
 into low-level signals every step, leaving the ECL310 supply-water PID + mixing
@@ -54,8 +54,9 @@ forecasts of outdoor temperature and global irradiation.
 ## Reward (`SkovenGymEnv.get_reward`)
 
 ```
-reward = -(0.8 * comfort_norm + 0.2 * energy_norm)
-comfort_norm = mean_zones(°C outside the flat [18,24] band) / 2 °C
+reward = -(0.6 * comfort_norm + 0.4 * energy_norm)
+comfort_norm = mean_zones(°C outside the band) / 2 °C
+# band: [18,24] occupied (Mon–Fri 06:30–17:00), [16,26] otherwise (skoven.yaml: comfort)
 energy_norm  = (radiator heat kW + AHU fan+coil kW) / 10 kW
 ```
 
@@ -64,34 +65,56 @@ in-band gradient other than "use less energy". The full rationale (why the old
 comfort gate, AHU discount, and exponential violation were removed) is in the
 `get_reward` docstring and comments.
 
+## Air-loop scenarios (`skoven.yaml: air_loop`, `aarhus_model/air_loop.py`)
+
+The AHU has no telemetry, so its assumptions are a named scenario rather than
+constants: design ventilation rate (ACH), schedule (`continuous` or `occupied`
+day-care hours with a setback rate), coil capacity (unlimited idealized coil, or a
+fraction of the design load at −12 °C), and fan-power scale. `ref_3ach_continuous`
+(the default) is the model the conference draft was built on. The same scenario
+name sizes the AHU in the model build and drives the supervisory simulator
+(time-varying damper baseline, no damper trim while in setback, post-step coil-cap
+override). See `docs/REVALIDATION_PLAN.md` §6 for the sensitivity grid.
+
+## PPO protocol (conference-draft spec)
+
+`gamma=0.997`, linear LR 3e-4→0, `n_steps=720` (one 5-day episode), minibatch 120,
+10 epochs, `ent_coef=0.01`, 500k steps, seed via `--seed`. The eval callback scores
+the full held-out season and keeps `best_model.zip`. Every run writes
+`run_config.json` (git + Twin4Build SHAs, all hyperparameters, scenario, windows).
+
 ## Workflow
 
+Environment: Twin4Build pinned to dev commit `74e4b0a9` (checked out as branch
+`aarhus-pin` in `../Twin4Build`); run with `CI=1` (disables Twin4Build's curses
+progress UI, which fails without a TTY).
+
 ```bash
-# train (per variant; ~500k steps, PPO)
-.venv/bin/python use_case/skoven_RL_control.py --variant hydronic
-.venv/bin/python use_case/skoven_RL_control.py --variant air
+# quick wiring check (any scenario / step size)
+CI=1 uv run python use_case/skoven_RL_control.py --smoke [--air-scenario ach0p9_occupied] [--eval-step-size 60]
 
-# quick wiring check
-.venv/bin/python use_case/skoven_RL_control.py --smoke
+# train (per variant / air scenario / seed)
+CI=1 uv run python use_case/skoven_RL_control.py --variant hydronic --air-scenario ref_3ach_continuous --seed 0
 
-# evaluate the saved best model on the held-out winter window
-.venv/bin/python use_case/skoven_RL_control.py --eval --variant hydronic
+# RL vs rule-based baseline on named windows (season, dec_4d, dec_30d) and step size
+CI=1 uv run python use_case/baseline_eval.py --compare --seed 0 --windows season,dec_30d,dec_4d
+CI=1 uv run python use_case/baseline_eval.py --compare --seed 0 --windows dec_30d --step-size 60
 
-# RL vs rule-based baseline (KPI table + trajectory plots; --models for
-# multi-checkpoint robustness)
-.venv/bin/python use_case/baseline_eval.py --compare --variant hydronic
-
-# training-curve diagnostics from a TensorBoard run dir
-.venv/bin/python scripts/plot_rl_training.py --run-dir use_case/logs/hydronic/PPO_1 \
-    --out use_case/plots_rl_training/training_stats.png --title "..."
+# Tier-A sensitivity: a policy trained on one air scenario, scored on another
+CI=1 uv run python use_case/baseline_eval.py --compare --air-scenario ach0p9_occupied \
+    --policy-air-scenario ref_3ach_continuous --seed 0
 ```
 
-Outputs are variant-scoped (`rl_config.variant_dirs`): logs/checkpoints/best
-model under `use_case/logs/<variant>/`, trajectory plots under
-`use_case/plots_<variant>/` and `use_case/plots_baseline_<variant>/`.
+At a 60 s step, forecasts keep their 600 s spacing (`forecast_stride`), so the
+policy sees the same 8.3 h forecast window it was trained on.
+
+Outputs: `use_case/logs/<variant>/<air_scenario>/seed<N>/` (checkpoints,
+best_model, TensorBoard; gitignored), `use_case/plots/...` (gitignored), and the
+committed summaries `results/kpis.csv` (one row per baseline / policy evaluation)
+and `results/rl/<variant>/<air_scenario>/seed<N>/run_config.json`.
 
 Train/eval windows come from `use_case/building_configs/skoven.yaml`; episodes
-are 5 days at 600 s steps, and eval runs the full winter window DST-safely
+are 5 days at 600 s steps, and eval runs DST-safely
 (`rl_config.dst_safe_chunks` — Twin4Build cannot simulate across a DST
 transition).
 

@@ -328,7 +328,8 @@ class T4BGymEnv(gym.Env):
                  excluding_periods: List[Tuple[datetime, datetime]] = None,
                  forecast_horizon: int = 0,
                  step_size: int = 600,
-                 warmup_period = 0):
+                 warmup_period = 0,
+                 forecast_stride: int = 1):
         """Initialize the gym environment.
         
         Args:
@@ -341,6 +342,11 @@ class T4BGymEnv(gym.Env):
             excluding_periods: List of (start, end) datetime tuples defining periods to exclude from training
             step_size: Simulation step size in seconds
             warmup_period: Number of steps to run before starting the episode (not implemented yet)
+            forecast_stride: Simulation steps between consecutive forecast points.
+                Forecasts are step-indexed, so a policy trained at 600 s and rolled
+                out at 60 s would otherwise see a 10x shorter forecast window. Set
+                stride = train_step / eval_step to keep the forecast's TIME horizon
+                (forecast_horizon * train_step seconds) identical.
         """
         super().__init__()
         self.simulator = self.simulator_class(model)
@@ -355,6 +361,7 @@ class T4BGymEnv(gym.Env):
         self.excluding_periods = excluding_periods or []
         self.warmup_period = warmup_period
         self.forecast_horizon = forecast_horizon
+        self.forecast_stride = max(1, int(forecast_stride))
 
         # Set up control inputs and observation outputs if io_config_file is provided
         assert io_config_file is not None, """io_config_file is mandatory. The JSON file should have this format:
@@ -655,10 +662,11 @@ class T4BGymEnv(gym.Env):
         scalar = component.output[column_name]
         start_idx = self.simulator.current_step
         n_t = scalar.n_t
-        end_idx = min(start_idx + self.forecast_horizon + 1, n_t)
+        stride = self.forecast_stride
+        end_idx = min(start_idx + self.forecast_horizon * stride + 1, n_t)
 
         forecast = scalar.history(i_t=slice(start_idx, end_idx), i_s=0, i_c=0)
-        forecast = forecast.detach().cpu().numpy()
+        forecast = forecast.detach().cpu().numpy().reshape(-1)[::stride]
 
         if len(forecast) < self.forecast_horizon + 1:
             if start_idx >= n_t - 1:

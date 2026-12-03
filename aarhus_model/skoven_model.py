@@ -41,6 +41,8 @@ from twin4build.systems.coil.coil_torch_system import CoilTorchSystem
 from twin4build.systems.fan.fan_torch_system import FanTorchSystem
 from twin4build.systems.damper.damper_torch_system import DamperTorchSystem
 
+from aarhus_model.air_loop import AirLoopScenario, load_air_scenario
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(SCRIPT_DIR, "generated_files", "data", "skoven")
 MODELS_DIR = os.path.join(SCRIPT_DIR, "generated_files", "models")
@@ -506,6 +508,7 @@ def hydronic_fcn(self, *, calibration_mode: bool = True) -> None:
         self.add_connection(radiator_position, rad_valve, "scheduleValue", "valvePosition")
 
         radiator = SpaceHeaterTorchSystem(id=f"{zone_id}_radiator", **RADIATOR_DEFAULTS)
+        _pin_radiator_ua(radiator)  # physical UA (Twin4Build 10x bug); re-pinned by sizing
         # Supply temperature now comes from the mixing shunt (the closed loop).
         self.add_connection(supply_mix, radiator, "airTemperatureOut", "supplyWaterTemperature")
         self.add_connection(rad_valve, radiator, "waterFlowRate", "waterFlowRate")
@@ -539,8 +542,19 @@ def hydronic_fcn(self, *, calibration_mode: bool = True) -> None:
 # ---------------------------------------------------------------------------
 # AHU (air-side — Junction components OK here)
 # ---------------------------------------------------------------------------
-def ahu_fcn(self, *, calibration_mode: bool = True) -> None:
-    """AHU: heat recovery + fan + heating coil + per-zone dampers."""
+def ahu_fcn(self, *, calibration_mode: bool = True,
+            air: Optional[AirLoopScenario] = None) -> None:
+    """AHU: heat recovery + fan + heating coil + per-zone dampers.
+
+    `air` (aarhus_model.air_loop) sets the unmeasured air-loop assumptions; None
+    = the reference scenario (3 ACH continuous, idealized coil, 800 W fan), which
+    reproduces the AHU_DEFAULTS values exactly. Fan nominal flow/power and the
+    heat-recovery max flows scale with ventilation_ach/3 (an AHU sized for the
+    scenario's design rate); the schedule and coil cap are applied per step by
+    the gym simulator, not here."""
+    if air is None:
+        air = load_air_scenario(None)
+    k = air.flow_scale
     outdoor = self.components["outdoor_environment"]
 
     heat_recovery = AirToAirHeatRecoverySystem(
@@ -549,16 +563,16 @@ def ahu_fcn(self, *, calibration_mode: bool = True) -> None:
         eps_100_h=AHU_DEFAULTS["hr_eps_100_h"],
         eps_75_c=AHU_DEFAULTS["hr_eps_75_c"],
         eps_100_c=AHU_DEFAULTS["hr_eps_100_c"],
-        primaryAirFlowRateMax=AHU_DEFAULTS["hr_primary_max_kgs"],
-        secondaryAirFlowRateMax=AHU_DEFAULTS["hr_secondary_max_kgs"],
+        primaryAirFlowRateMax=AHU_DEFAULTS["hr_primary_max_kgs"] * k,
+        secondaryAirFlowRateMax=AHU_DEFAULTS["hr_secondary_max_kgs"] * k,
         
     )
     self.add_connection(outdoor, heat_recovery, "outdoorTemperature", "primaryTemperatureIn")
 
     supply_fan = FanTorchSystem(
         id="supply_fan",
-        nominalAirFlowRate=AHU_DEFAULTS["fan_nominal_flow_kgs"],
-        nominalPowerRate=AHU_DEFAULTS["fan_nominal_power_W"],
+        nominalAirFlowRate=AHU_DEFAULTS["fan_nominal_flow_kgs"] * k,
+        nominalPowerRate=AHU_DEFAULTS["fan_nominal_power_W"] * k * air.fan_power_scale,
         c1=AHU_DEFAULTS["fan_c1"],
         c2=AHU_DEFAULTS["fan_c2"],
         c3=AHU_DEFAULTS["fan_c3"],
@@ -642,7 +656,7 @@ def ahu_fcn(self, *, calibration_mode: bool = True) -> None:
     # step 2 in t4b_gym_env.py) runs AFTER this connection is assigned, so an RL
     # action on `{zone}_supply_damper.damperPosition` still wins whenever the
     # policy config lists it; these schedules are the fallback otherwise.
-    ach = AHU_DEFAULTS["ventilation_ach"]
+    ach = air.ventilation_ach
     oversize = AHU_DEFAULTS["vav_oversize_factor"]
     damper_a = AHU_DEFAULTS["damper_a"]
     for slot, (zone_id, cfg) in enumerate(ZONES.items()):
@@ -731,7 +745,7 @@ def ahu_fcn(self, *, calibration_mode: bool = True) -> None:
 # ---------------------------------------------------------------------------
 # Master fcn / model factories
 # ---------------------------------------------------------------------------
-def make_fcn(calibration_mode: bool = True) -> Callable:
+def make_fcn(calibration_mode: bool = True, air_scenario: Optional[str] = None) -> Callable:
     """Master fcn factory.
 
     The hydronic system is the closed-loop mixing-shunt substation: the secondary
@@ -744,7 +758,7 @@ def make_fcn(calibration_mode: bool = True) -> Callable:
         # inject_heat_boundary=False: radiator Power drives heatGain in the full model.
         envelope_fcn(self, calibration_mode=calibration_mode, inject_heat_boundary=False)
         hydronic_fcn(self, calibration_mode=calibration_mode)
-        ahu_fcn(self, calibration_mode=calibration_mode)
+        ahu_fcn(self, calibration_mode=calibration_mode, air=load_air_scenario(air_scenario))
     return _fcn
 
 
@@ -794,16 +808,57 @@ def _read_window_mean(csv_name: str, start, end) -> float:
     return float(s[(s.index >= lo) & (s.index <= hi)].mean())
 
 
+def radiator_ua_from_rating(Q_nom: float, T_a: float, T_b: float, T_air: float,
+                            nelements: int) -> float:
+    """Steady-state UA [W/K] of SpaceHeaterTorchSystem's n-element model that
+    delivers Q_nom at the nominal (T_a supply, T_b return, T_air room) point.
+
+    Each element in steady state: m·cp·(T_{i-1} − T_i) = (UA/n)·(T_i − T_air)
+    with m = Q_nom / (cp·(T_a − T_b)); bisection on UA (output is monotone in UA).
+    Independent of thermal mass (steady state)."""
+    m_cp = Q_nom / (T_a - T_b)  # = m·cp (flow from the energy balance)
+
+    def q(UA):
+        T, P, ua = T_a, 0.0, UA / nelements
+        for _ in range(nelements):
+            T = (m_cp * T + ua * T_air) / (m_cp + ua)
+            P += ua * (T - T_air)
+        return P
+
+    lo, hi = 1e-6, 1e5
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if q(mid) < Q_nom else (lo, mid)
+    return 0.5 * (lo + hi)
+
+
+def _pin_radiator_ua(rad) -> None:
+    """Set the radiator UA from its nominal rating, in PHYSICAL units, and stop
+    SpaceHeaterTorchSystem from re-solving it.
+
+    Works around a Twin4Build bug (present at the pinned 74e4b0a9 and on main):
+    initialize() writes the fsolve'd UA with `self.UA.data.fill_(UA)`, i.e. into
+    the NORMALISED slot of a Parameter whose placeholder 10.0 froze max=10, so
+    UA.get() returned 10x the solved value (111 instead of 11.1 W/K). The 10x UA
+    made the water leave every radiator at room temperature (simulated return
+    ≈21.5 °C vs measured ≈37 °C) and made the sizing deliver 1.6x its rating."""
+    ua = radiator_ua_from_rating(float(rad.Q_flow_nominal_sh), float(rad.T_a_nominal_sh),
+                                 float(rad.T_b_nominal_sh), float(rad.TAir_nominal_sh),
+                                 int(rad.nelements))
+    rad.UA.set(ua, normalized=False)
+    rad.initialize_UA = False
+
+
 def _apply_sizing(model, *, Q_per_rad, T_sup, T_ret, T_air, m_per_rad) -> None:
-    """Pin each radiator's nominal rating to the operating point and set the fixed
-    radiator-loop flow. Must run BEFORE first initialize() (SpaceHeaterTorchSystem
-    solves and freezes UA from the nominal rating on first init)."""
+    """Pin each radiator's nominal rating to the operating point, set its UA from
+    that rating (see _pin_radiator_ua) and set the fixed radiator-loop flow."""
     for zone_id in ZONES:
         rad = model.components[f"{zone_id}_radiator"]
         rad.Q_flow_nominal_sh = float(Q_per_rad)
         rad.T_a_nominal_sh = float(T_sup)
         rad.T_b_nominal_sh = float(T_ret)
         rad.TAir_nominal_sh = float(T_air)
+        _pin_radiator_ua(rad)
     _set_radiator_flows(model, float(m_per_rad))
 
 
@@ -939,9 +994,12 @@ def apply_energy_balance_sizing(model, sizing: dict) -> None:
 def get_or_compute_sizing(window=None, step: int = 600, cache_path: str = None,
                           force: bool = False) -> dict:
     """Return the radiator energy-balance sizing dict, from the JSON cache if it
-    matches the requested window, otherwise compute it (compute_winter_sizing)
-    and cache it. Keyed on the window so a changed window transparently
-    recomputes. Pass force=True to always recompute."""
+    matches the requested window AND the current envelope pickle, otherwise
+    compute it (compute_winter_sizing) and cache it. The sizing simulates the
+    calibrated envelope, so it is also keyed on the envelope pickle's mtime —
+    otherwise a re-run of Stage 1 (or a model built before any pickle existed)
+    would silently keep sizing radiators for the OLD envelope. Pass force=True
+    to always recompute."""
     import datetime
     import json
     from dateutil.tz import gettz
@@ -950,12 +1008,15 @@ def get_or_compute_sizing(window=None, step: int = 600, cache_path: str = None,
         window = HYDRONIC_SIZING_WINDOW
     if cache_path is None:
         cache_path = SIZING_CACHE_PATH
+    envelope_mtime = (os.path.getmtime(ENVELOPE_RESULT_PICKLE)
+                      if os.path.exists(ENVELOPE_RESULT_PICKLE) else None)
 
     if not force and os.path.exists(cache_path):
         try:
             with open(cache_path) as f:
                 cached = json.load(f)
-            if cached.get("window") == list(window) and cached.get("step") == step:
+            if (cached.get("window") == list(window) and cached.get("step") == step
+                    and cached.get("envelope_mtime") == envelope_mtime):
                 return cached["sizing"]
         except (json.JSONDecodeError, KeyError, OSError):
             pass  # cache unreadable/stale — fall through to recompute
@@ -967,7 +1028,8 @@ def get_or_compute_sizing(window=None, step: int = 600, cache_path: str = None,
 
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     with open(cache_path, "w") as f:
-        json.dump({"window": list(window), "step": step, "sizing": sizing}, f, indent=2)
+        json.dump({"window": list(window), "step": step, "envelope_mtime": envelope_mtime,
+                   "sizing": sizing}, f, indent=2)
     return sizing
 
 
@@ -975,9 +1037,10 @@ def get_model(
     id: str = "skoven_model",
     fcn_: Optional[Callable] = None,
     calibration_mode: bool = True,
+    air_scenario: Optional[str] = None,
 ) -> tb.Model:
     if fcn_ is None:
-        fcn_ = make_fcn(calibration_mode=calibration_mode)
+        fcn_ = make_fcn(calibration_mode=calibration_mode, air_scenario=air_scenario)
     model = tb.Model(id=id)
     # force_config_overwrite=False: the parameters defined IN the fcn (constructors,
     # e.g. the 3-ACH damper sizing, RADIATOR_DEFAULTS, AHU_DEFAULTS) take priority;
@@ -1000,6 +1063,7 @@ def load_model_and_params(
     ahu_pickle: Optional[str] = None,
     calibration_mode: bool = False,
     apply_sizing: bool = True,
+    air_scenario: Optional[str] = None,
 ) -> tb.Model:
     """Load Skoven model and apply calibrated parameter pickles. Defaults to
     simulation mode (calibration_mode=False) so it's RL-ready.
@@ -1012,7 +1076,7 @@ def load_model_and_params(
     radiator flow, which are plain floats and are NOT restored by the pickles).
     Set apply_sizing=False only for diagnostics that want the raw defaults.
     """
-    model = get_model(calibration_mode=calibration_mode)
+    model = get_model(calibration_mode=calibration_mode, air_scenario=air_scenario)
 
     if envelope_pickle is None:
         envelope_pickle = ENVELOPE_RESULT_PICKLE

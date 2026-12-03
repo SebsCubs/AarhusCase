@@ -43,8 +43,10 @@ el_meter_id: "19591181"     # provisional (most active EL meter)
 # Estimation windows. Stage 1 (envelope) uses a cold window where ReMoni +
 # meters overlap; Stage 2 (hydronic) needs BMS water signals (BMS starts
 # 2025-03-30) so it uses the BMS-meter overlap. Meters end 2025-05-31.
-envelope_start: "2025-01-15"
-envelope_end: "2025-01-22"
+# 8 weeks (was 15-22 Jan): a 1-week window cannot constrain the slow wall/solar
+# modes, and room D ran away (+28 °C by March) in a free run. March is held out.
+envelope_start: "2025-01-06"
+envelope_end: "2025-03-03"
 # Hydronic stage now uses a real WINTER window: BMS water signals run to
 # 2026-03-30, and Jan-2026 shows a proper heating regime (T_sup ~50 °C,
 # T_ret ~36 °C, dT ~14 °C) that makes the radiator UA/flow genuinely
@@ -83,6 +85,12 @@ train_end: "2025-03-01"
 # single continuous segment. Widen again once per-room VAV control is added.
 eval_start: "2025-12-01"
 eval_end: "2026-03-01"
+# Named sub-windows of the eval season, matching the draft's Table 2 rows
+# ("1-5 Dec, 4 d" and "1-30 Dec, 30 d"; end dates are exclusive). The full
+# season is always available as `season`.
+eval_subwindows:
+  dec_4d: ["2025-12-01", "2025-12-05"]
+  dec_30d: ["2025-12-01", "2025-12-31"]
 
 # Radiator nominal parameters (initial guess; refined by Stage 2)
 radiator:
@@ -109,3 +117,49 @@ heating_curve:
   delta: 0.0
   T_min: 20.0
   T_max: 80.0
+
+# Air-loop (AHU) scenarios — the UNMEASURED assumptions behind the ventilation
+# energy (no AHU telemetry exists). `ref_3ach_continuous` reproduces the model the
+# conference draft (2026-09-07) was built on; the others are the sensitivity grid
+# of docs/REVALIDATION_PLAN.md §6. Selected with --air-scenario on training, eval
+# and baseline scripts; calibration always uses the reference (in calibration mode
+# the coil tracks return air, so ventilation is ~thermally neutral there).
+#
+#   ventilation_ach      design rate while the AHU runs [1/h], per room
+#   schedule             continuous | occupied
+#   setback_ach          rate outside occupied hours (schedule: occupied only)
+#   coil_capacity_frac   null = idealized unlimited coil; x = cap at x * the design
+#                        coil load (design-rate flow, post-heat-recovery air heated
+#                        to 21 °C at the Aarhus design outdoor temp, see below)
+#   fan_power_scale      multiplier on fan nominal power (1.0 = 800 W at 3 ACH)
+#
+# Fan nominal flow/power and heat-recovery max flows scale with ventilation_ach/3
+# (an AHU sized for the scenario's design rate: same specific fan power, same
+# heat-recovery operating fraction), and the per-room VAV dampers stay
+# oversized 2x the SCENARIO design flow, so the RL boost authority is the same
+# relative headroom in every scenario.
+# Comfort band (rl_config is the single reader). Occupied = air_loop.occupied_hours.
+comfort:
+  occupied_band_C: [18.0, 24.0]
+  unoccupied_band_C: [16.0, 26.0]   # relaxed nights/weekends (night setback allowed)
+
+air_loop:
+  default_scenario: ref_3ach_continuous
+  design_outdoor_temp_C: -12.0      # DS 418 design outdoor temperature, Aarhus
+  occupied_hours:                   # Skoven day-care opening hours (placeholder; also drives the comfort band)
+    weekdays: [0, 1, 2, 3, 4]       # Mon..Fri (Python weekday())
+    start: "06:30"
+    end: "17:00"
+  scenarios:
+    ref_3ach_continuous: {ventilation_ach: 3.0, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach2_continuous:     {ventilation_ach: 2.0, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach1p5_continuous:   {ventilation_ach: 1.5, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach0p9_continuous:   {ventilation_ach: 0.9, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach3_occupied:       {ventilation_ach: 3.0, schedule: occupied,   setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach1p5_occupied:     {ventilation_ach: 1.5, schedule: occupied,   setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach0p9_occupied:     {ventilation_ach: 0.9, schedule: occupied,   setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 1.0}
+    ach3_coilcap1:       {ventilation_ach: 3.0, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: 1.0,  fan_power_scale: 1.0}
+    ach3_coilcap0p5:     {ventilation_ach: 3.0, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: 0.5,  fan_power_scale: 1.0}
+    ach3_fan0p5:         {ventilation_ach: 3.0, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 0.5}
+    ach3_fan2:           {ventilation_ach: 3.0, schedule: continuous, setback_ach: 0.0, coil_capacity_frac: null, fan_power_scale: 2.0}
+    ach0p9_occupied_coilcap1: {ventilation_ach: 0.9, schedule: occupied, setback_ach: 0.0, coil_capacity_frac: 1.0, fan_power_scale: 1.0}

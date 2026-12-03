@@ -18,7 +18,7 @@ What is estimated vs. sized
   point so total radiator output matches the envelope's heat demand and each
   radiator delivers ~Q_meter/4 by construction. See skoven_model.py.
 - **Estimated by AD** (the genuinely identifiable, in-path levers):
-    * ecl310_pid: kp, Ti        — controller (supply tracking)
+    * ecl310_pid: kp            — controller gain (Ti fixed at PID_TI_FIXED_S)
     * per-radiator thermalMassHeatCapacity — radiator thermal inertia (dynamics)
 
 Targets (all are PRODUCED outputs in the closed loop, so all are valid AD targets):
@@ -55,6 +55,11 @@ STEP_SIZE = 600
 # signals get a slightly looser std than the ReMoni zone temps.
 ZONE_STD = 0.5
 WATER_STD = 1.0
+
+# ECL310 PID integral time [s], fixed (see run_estimation) and the kp search
+# bounds, kept inside the stable region of the 600 s-sampled loop.
+PID_TI_FIXED_S = 1800.0
+KP_BOUNDS = (1e-3, 0.06)
 
 
 def _window(building: str):
@@ -99,9 +104,15 @@ def run_estimation(building: str = "skoven", step: int = STEP_SIZE):
     # (component, attr, x0, lb, ub). Q_flow_nominal_sh / UA are SIZED above, not
     # estimated (non-AD), and the radiator flow is fixed by the sizing.
     pid = model.components["ecl310_pid"]
+    # Ti is FIXED, not fitted: free, it ran to its 60 s lower bound, which with a
+    # 600 s step (no valve-actuator dynamics in the model) is a numerical, not a
+    # physical, integral time. kp is bounded inside the discrete loop's stable
+    # region: with Ti=1800 s the supply oscillates step-to-step at kp >= 0.1
+    # (600 s step), while kp=0.05 is smooth at both 600 s and 60 s.
+    pid.Ti.set(PID_TI_FIXED_S, normalized=False)
+    print(f"  ECL310 PID: Ti fixed at {PID_TI_FIXED_S:.0f} s; kp in [{KP_BOUNDS[0]}, {KP_BOUNDS[1]}]")
     parameters = [
-        (pid, "kp", 0.05, 1e-3, 5.0),
-        (pid, "Ti", 1800.0, 60.0, 7200.0),
+        (pid, "kp", 0.02, *KP_BOUNDS),
     ]
     for zone_id in ZONES:
         radiator = model.components[f"{zone_id}_radiator"]
@@ -127,7 +138,7 @@ def run_estimation(building: str = "skoven", step: int = STEP_SIZE):
         end_time=end,
         step_size=step,
         method=("scipy", "SLSQP", "ad"),
-        options={"maxiter": maxiter},
+        options={"maxiter": maxiter, "fast": os.environ.get("AARHUS_FAST") == "1"},
     )
 
     os.makedirs(os.path.dirname(HYDRONIC_RESULT_PICKLE), exist_ok=True)
