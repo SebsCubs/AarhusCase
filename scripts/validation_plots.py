@@ -46,7 +46,7 @@ from aarhus_model.skoven_model import (
 
 TZ = "Europe/Copenhagen"
 
-ENVELOPE_WINDOW = ("2025-01-15", "2025-01-22")
+ENVELOPE_WINDOW = ("2025-03-03", "2025-03-31")  # held out from the 8-week Stage-1 fit
 HYDRONIC_WINDOW = ("2026-01-08", "2026-01-15")  # real winter heating regime (dT ~14 C)
 # The ONLY window where the district-heat meter (ends 2025-05-31) coincides with
 # the BMS water + ReMoni data AND still carries a heating signal is the narrow

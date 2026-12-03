@@ -1,0 +1,13 @@
+scenario,label,group,base_kWh,base_rad_kWh,base_coil_kWh,base_fan_kWh,ahu_share_pct,base_viol,coil_sat_h,rule_kWh,rule_saving_pct,rule_viol,rl_kWh,rl_saving_pct,rl_viol,invalid
+ref_3ach_continuous,"S0  3 ACH, 24/7 (draft)",Reference,12337.24,2576.31,8959.35,801.58,79.12,177.91,0.0,9665.8,21.65,106.47,11379.34,7.76,34.44,False
+ach2_continuous,"S1  2 ACH, 24/7  †",Ventilation rate,8335.0,2563.38,5237.23,534.39,69.25,562.78,0.0,6613.41,20.65,273.07,7179.89,13.86,235.0,True
+ach1p5_continuous,"S2  1.5 ACH, 24/7  †",Ventilation rate,6453.22,2551.06,3501.37,400.79,60.47,1147.29,0.0,5217.45,19.15,677.52,5679.57,11.99,525.28,True
+ach0p9_continuous,"S3  0.9 ACH, 24/7  †",Ventilation rate,4446.71,2521.9,1684.33,240.48,43.29,2726.65,0.0,3753.13,15.6,2088.68,4315.83,2.94,1258.62,True
+ach3_occupied,"S4  3 ACH, opening hours  †",Schedule,4964.02,2504.93,2172.92,286.17,49.54,3508.63,0.0,4149.47,16.41,2705.21,4430.7,10.74,2443.37,True
+ach1p5_occupied,"S5  1.5 ACH, opening hours  †",Schedule,3435.4,2473.44,818.87,143.09,28.0,5472.98,0.0,3066.66,10.73,4847.49,3512.57,-2.25,3915.05,True
+ach0p9_occupied,"S6  0.9 ACH, opening hours  †",Schedule,2954.26,2450.24,418.17,85.85,17.06,6904.15,0.0,2746.54,7.03,6450.28,3279.22,-11.0,5183.41,True
+ach3_coilcap1,S7  coil capped at design,Coil capacity,12336.99,2576.33,8959.08,801.58,79.12,177.91,0.17,9665.69,21.65,106.49,11409.21,7.52,34.43,False
+ach3_coilcap0p5,S8  coil capped at 50 %,Coil capacity,12298.01,2578.76,8917.66,801.58,79.03,177.64,201.0,9659.17,21.46,109.09,11966.42,2.7,64.9,False
+ach3_fan0p5,S9a fan power ×0.5,Fan power,12251.78,2576.31,9274.68,400.79,78.97,177.93,0.0,9581.5,21.8,106.46,11307.64,7.71,34.44,False
+ach3_fan2,S9b fan power ×2,Fan power,12510.28,2576.5,8330.61,1603.17,79.4,177.88,0.0,9837.75,21.36,106.48,11618.69,7.13,34.44,False
+ach0p9_occupied_coilcap1,"S10 0.9 ACH, hours, capped  †",Combined,2932.11,2451.66,394.6,85.85,16.39,6863.59,10.67,2724.6,7.08,6410.59,3247.3,-10.75,5137.44,True

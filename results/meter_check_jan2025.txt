@@ -1,0 +1,13 @@
+                scenario  meter_kW  rad_kW  coil_kW  ratio_rad  ratio_rad_coil
+ach0p9_occupied_coilcap1      0.71    1.38     0.46       1.93            2.58
+         ach0p9_occupied      0.71    1.38     0.48       1.93            2.60
+         ach1p5_occupied      0.71    1.38     0.79       1.93            3.04
+       ach0p9_continuous      0.71    1.38     1.48       1.93            4.01
+           ach3_occupied      0.71    1.38     1.58       1.93            4.14
+       ach1p5_continuous      0.71    1.38     2.47       1.93            5.39
+         ach2_continuous      0.71    1.38     3.30       1.93            6.54
+               ach3_fan2      0.71    1.38     4.64       1.93            8.42
+         ach3_coilcap0p5      0.71    1.38     4.91       1.93            8.81
+           ach3_coilcap1      0.71    1.38     4.93       1.93            8.83
+     ref_3ach_continuous      0.71    1.38     4.93       1.93            8.83
+             ach3_fan0p5      0.71    1.38     5.08       1.93            9.04

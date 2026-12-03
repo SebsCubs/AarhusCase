@@ -1,0 +1,233 @@
+{
+  "created": "2026-11-23T02:27:49+00:00",
+  "aarhuscase": {
+    "sha": "4aeec9ec68b909355559368ed24d0a30591af09d",
+    "dirty": true
+  },
+  "twin4build": {
+    "sha": "74e4b0a974abc44df00418669587fb63e9dcc947",
+    "dirty": false
+  },
+  "python": "3.12.16",
+  "kind": "compare",
+  "air_scenario": {
+    "name": "ref_3ach_continuous",
+    "ventilation_ach": 3.0,
+    "schedule": "continuous",
+    "setback_ach": 0.0,
+    "coil_capacity_frac": null,
+    "fan_power_scale": 1.0,
+    "occupied_weekdays": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "occupied_start": "06:30",
+    "occupied_end": "17:00",
+    "design_outdoor_temp_C": -12.0
+  },
+  "policy_air_scenario": "ref_3ach_continuous",
+  "variant": "hydronic",
+  "seed": 0,
+  "models": [
+    "best_model.zip",
+    "ppo_skoven.zip"
+  ],
+  "step_size": 600,
+  "results": {
+    "dec_4d|best_model.zip": {
+      "baseline": {
+        "total_energy_kWh": 556.0274301656583,
+        "heating_energy_kWh": 95.65933575975814,
+        "ahu_energy_kWh": 460.36809440590014,
+        "fan_energy_kWh": 35.625944152277015,
+        "coil_heating_kWh": 424.7421502536231,
+        "ahu_share_pct": 82.79593225620934,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 21.0,
+        "supply_water_mean_C": 41.861602131505336,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 0.4548857162392117
+      },
+      "rl": {
+        "total_energy_kWh": 337.11509346281866,
+        "heating_energy_kWh": 137.1725651052306,
+        "ahu_energy_kWh": 199.94252835758806,
+        "fan_energy_kWh": 36.04398247860635,
+        "coil_heating_kWh": 163.8985458789817,
+        "ahu_share_pct": 59.30987138659226,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 47.78191455547031,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 1.0568058198898784
+      }
+    },
+    "dec_4d|ppo_skoven.zip": {
+      "baseline": {
+        "total_energy_kWh": 556.0274301656583,
+        "heating_energy_kWh": 95.65933575975814,
+        "ahu_energy_kWh": 460.36809440590014,
+        "fan_energy_kWh": 35.625944152277015,
+        "coil_heating_kWh": 424.7421502536231,
+        "ahu_share_pct": 82.79593225620934,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 21.0,
+        "supply_water_mean_C": 41.861602131505336,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 0.4548857162392117
+      },
+      "rl": {
+        "total_energy_kWh": 337.1152983313124,
+        "heating_energy_kWh": 137.17236264005243,
+        "ahu_energy_kWh": 199.94293569125998,
+        "fan_energy_kWh": 36.04398247860635,
+        "coil_heating_kWh": 163.89895321265362,
+        "ahu_share_pct": 59.30995617254924,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 47.7818694377949,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 1.0568088843357324
+      }
+    },
+    "dec_30d|best_model.zip": {
+      "baseline": {
+        "total_energy_kWh": 3908.752749507902,
+        "heating_energy_kWh": 720.0174090044682,
+        "ahu_energy_kWh": 3188.7353405034337,
+        "fan_energy_kWh": 267.1945811420776,
+        "coil_heating_kWh": 2921.5407593613563,
+        "ahu_share_pct": 81.57935650713348,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 20.986948702843176,
+        "supply_water_mean_C": 42.335324734905164,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 0.5561360971508533
+      },
+      "rl": {
+        "total_energy_kWh": 2594.1662256884592,
+        "heating_energy_kWh": 1044.5736351657247,
+        "ahu_energy_kWh": 1549.5925905227343,
+        "fan_energy_kWh": 267.6126194684069,
+        "coil_heating_kWh": 1281.9799710543275,
+        "ahu_share_pct": 59.73374316487726,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 48.086749108277765,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 1.2003263970405442
+      }
+    },
+    "dec_30d|ppo_skoven.zip": {
+      "baseline": {
+        "total_energy_kWh": 3908.752749507902,
+        "heating_energy_kWh": 720.0174090044682,
+        "ahu_energy_kWh": 3188.7353405034337,
+        "fan_energy_kWh": 267.1945811420776,
+        "coil_heating_kWh": 2921.5407593613563,
+        "ahu_share_pct": 81.57935650713348,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 20.986948702843176,
+        "supply_water_mean_C": 42.335324734905164,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 0.5561360971508533
+      },
+      "rl": {
+        "total_energy_kWh": 2594.2648258526356,
+        "heating_energy_kWh": 1044.7235114387654,
+        "ahu_energy_kWh": 1549.5413144138702,
+        "fan_energy_kWh": 267.6126194684069,
+        "coil_heating_kWh": 1281.9286949454633,
+        "ahu_share_pct": 59.729496347952654,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 48.09088669589345,
+        "ahu_coil_cooling_kWh": 0.0,
+        "comfort_degree_hours": 0.0,
+        "comfort_pct_in_band": 100.0,
+        "comfort_rmse_target": 1.2002430418401944
+      }
+    },
+    "season|best_model.zip": {
+      "baseline": {
+        "total_energy_kWh": 12337.265954651935,
+        "heating_energy_kWh": 2576.3061509002187,
+        "ahu_energy_kWh": 9760.959803751717,
+        "fan_energy_kWh": 801.5837434262328,
+        "coil_heating_kWh": 8959.376060325485,
+        "ahu_share_pct": 79.11768976716607,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 20.43201328513042,
+        "supply_water_mean_C": 46.851791692287144,
+        "ahu_coil_cooling_kWh": 10.090959585813298,
+        "comfort_degree_hours": 177.93473356036478,
+        "comfort_pct_in_band": 97.62538580246914,
+        "comfort_rmse_target": 1.252111260361251
+      },
+      "rl": {
+        "total_energy_kWh": 11379.34196821015,
+        "heating_energy_kWh": 3526.489904116538,
+        "ahu_energy_kWh": 7852.852064093612,
+        "fan_energy_kWh": 966.9322417749909,
+        "coil_heating_kWh": 6885.919822318621,
+        "ahu_share_pct": 69.00972029869301,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 51.869144860186616,
+        "ahu_coil_cooling_kWh": 9.384143107753475,
+        "comfort_degree_hours": 34.44387136394857,
+        "comfort_pct_in_band": 97.95138888888889,
+        "comfort_rmse_target": 1.4314221587515963
+      }
+    },
+    "season|ppo_skoven.zip": {
+      "baseline": {
+        "total_energy_kWh": 12337.265954651935,
+        "heating_energy_kWh": 2576.3061509002187,
+        "ahu_energy_kWh": 9760.959803751717,
+        "fan_energy_kWh": 801.5837434262328,
+        "coil_heating_kWh": 8959.376060325485,
+        "ahu_share_pct": 79.11768976716607,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 20.43201328513042,
+        "supply_water_mean_C": 46.851791692287144,
+        "ahu_coil_cooling_kWh": 10.090959585813298,
+        "comfort_degree_hours": 177.93473356036478,
+        "comfort_pct_in_band": 97.62538580246914,
+        "comfort_rmse_target": 1.252111260361251
+      },
+      "rl": {
+        "total_energy_kWh": 11408.90070298934,
+        "heating_energy_kWh": 3526.664973717205,
+        "ahu_energy_kWh": 7882.235729272135,
+        "fan_energy_kWh": 966.8849973006221,
+        "coil_heating_kWh": 6915.350731971514,
+        "ahu_share_pct": 69.08847692229318,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 51.87077281336897,
+        "ahu_coil_cooling_kWh": 9.370037542413966,
+        "comfort_degree_hours": 34.44844984613131,
+        "comfort_pct_in_band": 97.95138888888889,
+        "comfort_rmse_target": 1.4313844353838765
+      }
+    }
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "created": "2026-11-23T04:49:32+00:00",
+  "aarhuscase": {
+    "sha": "4aeec9ec68b909355559368ed24d0a30591af09d",
+    "dirty": true
+  },
+  "twin4build": {
+    "sha": "74e4b0a974abc44df00418669587fb63e9dcc947",
+    "dirty": false
+  },
+  "python": "3.12.16",
+  "kind": "compare",
+  "air_scenario": {
+    "name": "ach3_occupied",
+    "ventilation_ach": 3.0,
+    "schedule": "occupied",
+    "setback_ach": 0.0,
+    "coil_capacity_frac": null,
+    "fan_power_scale": 1.0,
+    "occupied_weekdays": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "occupied_start": "06:30",
+    "occupied_end": "17:00",
+    "design_outdoor_temp_C": -12.0
+  },
+  "policy_air_scenario": "ref_3ach_continuous",
+  "variant": "hydronic",
+  "seed": 0,
+  "models": [
+    "best_model.zip"
+  ],
+  "step_size": 600,
+  "results": {
+    "season|best_model.zip": {
+      "baseline": {
+        "total_energy_kWh": 4964.020002404806,
+        "heating_energy_kWh": 2504.9277960097115,
+        "ahu_energy_kWh": 2459.0922063950948,
+        "fan_energy_kWh": 286.1708927075944,
+        "coil_heating_kWh": 2172.9213136875005,
+        "ahu_share_pct": 49.538321868239734,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 19.39178270645531,
+        "supply_water_mean_C": 46.879819337427186,
+        "ahu_coil_cooling_kWh": 15.69484825948832,
+        "comfort_degree_hours": 3508.627134582378,
+        "comfort_pct_in_band": 87.14313271604938,
+        "comfort_rmse_target": 2.4736887304656383
+      },
+      "rl": {
+        "total_energy_kWh": 4430.704237584482,
+        "heating_energy_kWh": 3173.6897795278564,
+        "ahu_energy_kWh": 1257.0144580566257,
+        "fan_energy_kWh": 299.8873221062139,
+        "coil_heating_kWh": 957.1271359504117,
+        "ahu_share_pct": 28.370534133009993,
+        "coil_saturated_hours": 0.0,
+        "supply_air_mean_C": 18.0,
+        "supply_water_mean_C": 51.95572999102778,
+        "ahu_coil_cooling_kWh": Infinity,
+        "comfort_degree_hours": 2443.365379362478,
+        "comfort_pct_in_band": 89.47916666666667,
+        "comfort_rmse_target": 2.3064167760062317
+      }
+    }
+  }
+}

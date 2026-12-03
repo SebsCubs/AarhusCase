@@ -1,0 +1,94 @@
+{
+  "created": "2026-11-23T05:07:43+00:00",
+  "aarhuscase": {
+    "sha": "4aeec9ec68b909355559368ed24d0a30591af09d",
+    "dirty": true
+  },
+  "twin4build": {
+    "sha": "74e4b0a974abc44df00418669587fb63e9dcc947",
+    "dirty": false
+  },
+  "python": "3.12.16",
+  "kind": "train",
+  "variant": "hydronic",
+  "variant_spec": {
+    "damper_trim": true,
+    "radiator_trim": true,
+    "description": "Per-room VAV dampers + per-room radiator valves (hydronic zoning)"
+  },
+  "air_scenario": {
+    "name": "ach0p9_occupied",
+    "ventilation_ach": 0.9,
+    "schedule": "occupied",
+    "setback_ach": 0.0,
+    "coil_capacity_frac": null,
+    "fan_power_scale": 1.0,
+    "occupied_weekdays": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "occupied_start": "06:30",
+    "occupied_end": "17:00",
+    "design_outdoor_temp_C": -12.0
+  },
+  "seed": 0,
+  "tag": null,
+  "total_timesteps": 500000,
+  "reload": false,
+  "checkpoint_freq": 25000,
+  "eval_freq": 25000,
+  "reward": {
+    "W_COMFORT": 0.6,
+    "W_ENERGY": 0.4,
+    "COMFORT_VIOL_REF_C": 2.0,
+    "ENERGY_REF_KW": 10.0,
+    "comfort": {
+      "occupied_band_C": [
+        18.0,
+        24.0
+      ],
+      "unoccupied_band_C": [
+        16.0,
+        26.0
+      ],
+      "occupied_weekdays": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "occupied_hours": [
+        "06:30",
+        "17:00"
+      ]
+    }
+  },
+  "ppo": {
+    "gamma": 0.997,
+    "n_steps": 720,
+    "batch_size": 120,
+    "n_epochs": 10,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "ent_coef": 0.01,
+    "max_grad_norm": 0.5,
+    "learning_rate": "linear(0.0003->0)"
+  },
+  "step_size": 600,
+  "episode_steps": 720,
+  "forecast_horizon_steps": 50,
+  "windows": {
+    "train": [
+      "2024-12-01 00:00:00+01:00",
+      "2025-03-01 00:00:00+01:00"
+    ],
+    "eval": [
+      "2025-12-01 00:00:00+01:00",
+      "2026-03-01 00:00:00+01:00"
+    ]
+  }
+}
